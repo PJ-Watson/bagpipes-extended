@@ -40,7 +40,7 @@ __all__ = [
 
 def mod_calculate_derived_quantities(self):
     """
-    Calculate derived quantities from the star fformation history.
+    Calculate derived quantities from the star formation history.
 
     This extends the bagpipes functionality to include additional
     nth percentile formation times.

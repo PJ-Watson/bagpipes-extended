@@ -94,11 +94,9 @@ def init_worker(
     prior_inst = prior(*prior_args)
 
 
-def worker_process_components(
-    arr_idx: int,
-) -> None:
+def worker_process_batch(bounds: tuple[int, int]) -> int:
     """
-    Process a single model galaxy and fill in a row of the shared arrays.
+    Process a batch of model galaxies and fill in the shared arrays.
 
     Transforms the unit cube-sampled parameters to physical parameters,
     and updates the process instance of
@@ -107,17 +105,30 @@ def worker_process_components(
 
     Parameters
     ----------
-    arr_idx : int
-        The row index corresponding to the sample being processed.
+    bounds : tuple[int, int]
+        The row indices (start, stop) corresponding to the batch being
+        processed.
+
+    Returns
+    -------
+    int
+        The number of samples processed.
     """
 
-    # Transform the unit cube to physical parameters
-    param_vector = prior_inst.transform(shared_init_params[arr_idx])
+    # Get the range being processed
+    start, stop = bounds
 
-    # Update the shared memory array of parameters
-    shared_init_params[arr_idx] = param_vector
+    for idx in range(start, stop):
 
-    shared_model_atlas[arr_idx] = spec_generator.sample_phot(param_vector)
+        # Transform the unit cube to physical parameters
+        param_vector = prior_inst.transform(shared_init_params[idx])
+
+        # Update the shared memory array of parameters
+        shared_init_params[idx] = param_vector
+
+        shared_model_atlas[idx] = spec_generator.sample_phot(param_vector)
+
+    return stop - start
 
 
 class AtlasGenerator:
@@ -370,7 +381,7 @@ class AtlasGenerator:
         self.param_vectors = np.ndarray(
             (n_samples, self.ndim), dtype=float, buffer=self.shm_init_params.buf
         )
-        self.param_vectors[:] = self.rng.random((n_samples, self.ndim), dtype=float)
+        self.rng.random(dtype=float, out=self.param_vectors)
 
         self.shm_model_atlas = self.smm.SharedMemory(
             size=(np.dtype(float).itemsize * n_samples * n_output)
@@ -520,15 +531,15 @@ class AtlasGenerator:
 
         self.initialise_process_pool(self.n_proc)
 
-        chunksize = max(1, n_samples // (self.n_proc * 40))
-        for _ in tqdm(
-            self.process_pool.imap_unordered(
-                worker_process_components, np.arange(n_samples), chunksize=chunksize
-            ),
-            total=n_samples,
-            mininterval=0.1,
-        ):
-            pass
+        batch_size = max(1, n_samples // (self.n_proc * 40))
+        batches = [
+            (i, min(i + batch_size, n_samples)) for i in range(0, n_samples, batch_size)
+        ]
+        with tqdm(total=n_samples, mininterval=0.1) as pbar:
+            for count in self.process_pool.imap_unordered(
+                worker_process_batch, batches
+            ):
+                pbar.update(count)
 
     def write_samples(
         self,

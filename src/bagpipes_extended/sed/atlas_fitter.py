@@ -235,11 +235,6 @@ def fit_single(
         K_phot = -0.5 * np.sum(log_error_factors)
         inv_sigma_sq_phot = 1.0 / galaxy.photometry[:, 2] ** 2
 
-    if galaxy.index_list is not None:
-        log_error_factors = np.log(2 * np.pi * galaxy.indices[:, 1] ** 2)
-        K_ind = -0.5 * np.sum(log_error_factors)
-        inv_sigma_sq_ind = 1.0 / galaxy.indices[:, 1] ** 2
-
     if z_range is None:
         scaling, chisq_arr = calc_scaling_and_chisq(
             shared_model_atlas,
