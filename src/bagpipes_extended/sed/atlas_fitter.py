@@ -29,7 +29,7 @@ from numpy.typing import ArrayLike
 from tqdm import tqdm
 
 from bagpipes_extended.c_utils import calc_scaling_and_chisq
-from bagpipes_extended.sed.specgen import BagpipesSpecGenerator
+from bagpipes_extended.sed.specgen import BagpipesSpecGenerator, ExtendedModelGalaxy
 
 __all__ = ["AtlasFitter"]
 
@@ -60,11 +60,89 @@ def temp_chdir(path):
         os.chdir(_oldCWD)
 
 
+_SFH_DERIVED_VARS = {
+    "stellar_mass",
+    "formed_mass",
+    "sfr",
+    "ssfr",
+    "nsfr",
+    "mass_weighted_age",
+    "tform",
+    "tquench",
+}
+
+
+def _compute_posterior_derived(
+    spec_gen: BagpipesSpecGenerator,
+    samples2d: np.ndarray,
+    params: list[str],
+    vars: list[str],
+    photometry: np.ndarray | None = None,
+    full_catalogue: bool = False,
+) -> dict[str, np.ndarray]:
+    """Evaluate derived SFH (and optional UVJ / chi^2) quantities on posterior samples."""
+    n_post = samples2d.shape[0]
+    param_to_idx = {name: i for i, name in enumerate(params)}
+
+    need_full_sed = full_catalogue or any(v in ("UV_colour", "VJ_colour") for v in vars)
+    derived: dict[str, np.ndarray] = {
+        v: np.empty(n_post, dtype=float)
+        for v in vars
+        if v not in param_to_idx and v not in ("UV_colour", "VJ_colour")
+    }
+    if need_full_sed:
+        uvj = np.empty((n_post, 3), dtype=float)
+    if full_catalogue and photometry is not None:
+        chisq_phot = np.empty(n_post, dtype=float)
+        obs_flux = photometry[:, 1]
+        inv_var = 1.0 / photometry[:, 2] ** 2
+
+    # Ensure underlying ExtendedModelGalaxy exists once
+    if spec_gen.model_gal is None:
+        init_comps = spec_gen.update_model_components(samples2d[0])
+        spec_gen.model_gal = ExtendedModelGalaxy(
+            init_comps, spec_wavs=spec_gen.spec_wavs, **spec_gen.model_kwargs
+        )
+
+    gal = spec_gen.model_gal
+    for j in range(n_post):
+        comps = spec_gen.update_model_components(samples2d[j])
+        if need_full_sed:
+            gal.update(comps, fast_spec_only=False)
+            uvj[j] = gal.uvj
+            if full_catalogue and photometry is not None:
+                chisq_phot[j] = np.sum((obs_flux - gal.photometry) ** 2 * inv_var)
+        else:
+            # Fast path: only update SFH + derived quantities, skip full SED integration
+            gal.sfh.update(comps, fast_spec_only=False)
+
+        for v in derived:
+            if v in _SFH_DERIVED_VARS:
+                derived[v][j] = getattr(gal.sfh, v)
+
+    # Populate fitted parameter columns directly from samples2d
+    for v, idx in param_to_idx.items():
+        if v in vars:
+            derived[v] = samples2d[:, idx]
+
+    if need_full_sed:
+        if "UV_colour" in vars:
+            derived["UV_colour"] = uvj[:, 0] - uvj[:, 1]
+        if "VJ_colour" in vars:
+            derived["VJ_colour"] = uvj[:, 1] - uvj[:, 2]
+    if full_catalogue and photometry is not None:
+        derived["chisq_phot"] = chisq_phot
+
+    return derived
+
+
 def init_worker(
     shared_param_samples_name: str,
     shared_param_samples_shape: tuple[int],
     shared_model_atlas_name: str,
     shared_model_atlas_shape: tuple[int],
+    fit_instructions: dict | None = None,
+    model_kwargs: dict | None = None,
 ):
     """
     Initialize global objects within an isolated worker process.
@@ -85,6 +163,12 @@ def init_worker(
         atlas.
     shared_model_atlas_shape : tuple of int
         The shape of the model atlas.
+    fit_instructions : dict
+        A dictionary containing the details of the model, as well as any
+        constraints and priors on the parameters.
+    model_kwargs : dict, optional
+        Any additional keyword arguments to pass to
+        `~bagpipes_extended.sed.specgen.ExtendedModelGalaxy`.
     """
 
     global shm_param_samples, shared_param_samples
@@ -102,6 +186,14 @@ def init_worker(
     shared_model_atlas = np.ndarray(
         shared_model_atlas_shape, dtype=float, buffer=shm_model_atlas.buf
     )
+
+    global worker_spec_gen
+    if fit_instructions is not None and model_kwargs is not None:
+        worker_spec_gen = BagpipesSpecGenerator(
+            fit_instructions=fit_instructions, **model_kwargs
+        )
+    else:
+        worker_spec_gen = None
 
 
 def fit_single(
@@ -162,7 +254,7 @@ def fit_single(
         if z_idxs[0] == shared_param_samples.shape[1] or z_idxs[1] == 0:
             raise ValueError("Redshift range not covered by model atlas.")
 
-        scaling, chisq_arr = calc_scaling(
+        scaling, chisq_arr = calc_scaling_and_chisq(
             shared_model_atlas[z_idxs[0] : z_idxs[1]],
             np.ascontiguousarray(galaxy.photometry[:, 1]),
             inv_sigma_sq_phot,
@@ -170,42 +262,53 @@ def fit_single(
 
         param2d = shared_param_samples[:, z_idxs[0] : z_idxs[1]]
 
-    map_idx = np.argmin(chisq_arr)
-    lnlike_oned = K_phot - 0.5 * chisq_arr
+    map_idx = int(np.argmin(chisq_arr))
+    chisq_min = chisq_arr[map_idx]
+    lnz = K_phot - 0.5 * chisq_min
 
-    param2d = np.concatenate([param2d, np.atleast_2d(lnlike_oned)]).T
-
-    for i, p in enumerate(params):
-        if "massformed" in p:
-            # Log of the scaling factor since massformed is already log10
-            param2d[:, i] += np.log10(scaling)
-
-    chisq_min = chisq_arr[map_idx]  # np.nanmin(chisq_arr)
     shift_chisq = chisq_arr - chisq_min
-    unnorm_weights = np.exp(-0.5 * shift_chisq)
-    weight_sum = np.nansum(unnorm_weights)
+    # Anything above chi2>700 underflows to 0 even on float64
+    valid_idx = np.flatnonzero(np.isfinite(shift_chisq) & (shift_chisq < 700.0))
 
-    if weight_sum > 0:
-        weights = unnorm_weights / weight_sum
-        finite_mask = np.isfinite(weights) & (weights > 0)
-        sum_finite = np.sum(weights[finite_mask])
-        if sum_finite > 0:
-            p = weights[finite_mask] / sum_finite
-            samples2d = rng.choice(param2d[finite_mask], n_posterior, p=p)
-        else:
-            samples2d = np.zeros((n_posterior, param2d.shape[1]))
+    n_params = param2d.shape[0]
+    if valid_idx.size > 0:
+        unnorm_weights = np.exp(-0.5 * shift_chisq[valid_idx])
+        weight_sum = np.sum(unnorm_weights)
     else:
-        samples2d = np.zeros((n_posterior, param2d.shape[1]))
+        weight_sum = 0.0
 
-    results = {}
+    if weight_sum > 0.0:
+        p = unnorm_weights / weight_sum
+        chosen_idx = rng.choice(valid_idx, size=n_posterior, p=p)
 
-    results["samples2d"] = samples2d[:, :-1]
-    results["lnlike"] = samples2d[:, -1]
-    results["lnz"] = lnlike_oned[map_idx]
-    results["lnz_err"] = np.nan
+        # Slice ONLY the n_posterior models instead of all in atlas
+        samples_params = param2d[
+            :, chosen_idx
+        ].T.copy()  # shape: (n_posterior, n_params)
+        log_scaling = np.log10(scaling[chosen_idx])
+        for i, name in enumerate(params):
+            if "massformed" in name:
+                # Log of the scaling factor since massformed is already log10
+                samples_params[:, i] += log_scaling
 
-    results["median"] = np.median(samples2d, axis=0)
-    results["conf_int"] = np.percentile(results["samples2d"], (16, 84), axis=0)
+        samples_lnlike = K_phot - 0.5 * chisq_arr[chosen_idx]
+        samples_chisq = chisq_arr[chosen_idx]
+    else:
+        samples_params = np.zeros((n_posterior, n_params), dtype=float)
+        samples_lnlike = np.zeros(n_posterior, dtype=float)
+        samples_chisq = np.full(n_posterior, np.nan, dtype=float)
+
+    results = {
+        "samples2d": samples_params,
+        "lnlike": samples_lnlike,
+        "chisq_phot": samples_chisq,  # Re-usable by fit_object without recomputing SEDs
+        "lnz": lnz,
+        "lnz_err": np.nan,
+        "median": np.append(
+            np.median(samples_params, axis=0), np.median(samples_lnlike)
+        ),
+        "conf_int": np.percentile(samples_params, (16, 84), axis=0),
+    }
 
     return results
 
@@ -229,6 +332,7 @@ def fit_object(
     vars: list[str] | None = None,
     rng_seed: int | None = None,
     params: list[str] | None = None,
+    vary_filt_list: bool = False,
 ) -> dict:
     """
     Fit a single object from the catalogue.
@@ -307,17 +411,19 @@ def fit_object(
         The seed for the RNG generator.
     params : list, optional
         A list of the parameter names used in the fit.
+    vary_filt_list : bool, optional
+        If ``True``, each object has a different filter list. By default
+        ``False``.
 
     Returns
     -------
     dict
         The row data for the results table.
     """
-
     galaxy = bagpipes.galaxy(
         ID,
         load_data,
-        filt_list=filt_list,
+        filt_list=filt_list,  # if vary_filt_list else None,
         spectrum_exists=spectrum_exists,
         photometry_exists=photometry_exists,
         load_indices=load_indices,
@@ -327,73 +433,62 @@ def fit_object(
     posterior_path = posterior_parent_path / f"{ID}.h5"
 
     if not posterior_path.is_file():
-
-        if z is not None:
-            z_range = [z - redshift_range / 2, z + redshift_range / 2]
-        else:
-            z_range = None
-
+        z_range = (
+            [z - redshift_range / 2, z + redshift_range / 2] if z is not None else None
+        )
         results = fit_single(
             galaxy,
             z_range,
             n_posterior=n_posterior,
             params=params,
-            rng_seed=rng_seed + int(ID),
+            rng_seed=rng_seed + int(ID) if rng_seed is not None else None,
         )
-
         with h5py.File(posterior_path, "w") as file:
-
-            # This is necessary for converting large arrays to strings
             np.set_printoptions(threshold=10**7)
             file.attrs["fit_instructions"] = str(fit_instructions)
             np.set_printoptions(threshold=10**4)
-
-            for k in results.keys():
-                file.create_dataset(k, data=results[k])
-
+            for k, val in results.items():
+                file.create_dataset(k, data=val)
     else:
         with h5py.File(posterior_path, "r") as file:
-            results = {}
-            results["lnz"] = file["lnz"][()]
-            results["lnz_err"] = file["lnz_err"][()]
+            results = {
+                "samples2d": file["samples2d"][()],
+                "lnz": file["lnz"][()],
+                "lnz_err": file["lnz_err"][()],
+            }
 
-    with temp_chdir(out_path):
-        # Create a posterior object to hold the results of the fit.
-        posterior_obj = bagpipes.fitting.posterior(
-            galaxy, run=run, n_samples=n_posterior
+    # Reuse worker-cached spec generator (or lazily construct if vary_filt_list=True)
+    spec_gen = worker_spec_gen
+    if spec_gen is None or vary_filt_list:
+        spec_gen = BagpipesSpecGenerator(
+            fit_instructions=fit_instructions,
+            filt_list=filt_list,
+            phot_units="ergscma",
         )
 
-        samples = posterior_obj.samples
+    samples = _compute_posterior_derived(
+        spec_gen=spec_gen,
+        samples2d=results["samples2d"],
+        params=params,
+        vars=vars,
+        photometry=galaxy.photometry if photometry_exists else None,
+        full_catalogue=full_catalogue,
+    )
 
-        row_data = {}
-        row_data["#ID"] = ID
+    row_data = {"#ID": ID}
+    for v in vars:
+        p16, p50, p84 = np.percentile(samples[v], (16, 50, 84))
+        row_data[f"{v}_16"] = p16
+        row_data[f"{v}_50"] = p50
+        row_data[f"{v}_84"] = p84
 
-        for v in vars:
-            if v == "UV_colour":
-                values = samples["uvj"][:, 0] - samples["uvj"][:, 1]
+    row_data["input_redshift"] = z if z is not None else np.nan
+    row_data["log_evidence"] = results["lnz"]
+    row_data["log_evidence_err"] = results["lnz_err"]
 
-            elif v == "VJ_colour":
-                values = samples["uvj"][:, 1] - samples["uvj"][:, 2]
-
-            else:
-                values = samples[v]
-
-            row_data[f"{v}_16"] = np.percentile(values, 16)
-            row_data[f"{v}_50"] = np.percentile(values, 50)
-            row_data[f"{v}_84"] = np.percentile(values, 84)
-
-        if z is not None:
-            row_data["input_redshift"] = z
-        else:
-            row_data["input_redshift"] = np.nan
-
-        row_data["log_evidence"] = results["lnz"]
-        row_data["log_evidence_err"] = results["lnz_err"]
-
-        if full_catalogue and photometry_exists:
-            row_data["chisq_phot"] = np.min(samples["chisq_phot"])
-            n_bands = np.sum(galaxy.photometry[:, 1] != 0.0)
-            row_data["n_bands"] = n_bands
+    if full_catalogue and photometry_exists:
+        row_data["chisq_phot"] = np.min(samples["chisq_phot"])
+        row_data["n_bands"] = int(np.sum(galaxy.photometry[:, 1] != 0.0))
 
     return row_data
 
@@ -539,6 +634,8 @@ class AtlasFitter:
                 self.shared_param_samples.shape,
                 self.shm_model_atlas.name,
                 self.shared_model_atlas.shape,
+                self.fit_instructions,
+                self.model_kwargs,
             ),
         )
 
@@ -929,6 +1026,7 @@ class AtlasFitter:
             full_catalogue=self.full_catalogue,
             rng_seed=self.seed,
             params=self.params,
+            vary_filt_list=vary_filt_list,
         )
 
         self.initialise_process_pool(n_proc)
