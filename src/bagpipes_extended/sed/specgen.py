@@ -665,8 +665,28 @@ class BagpipesSpecGenerator(object):
 
         self._process_fit_instructions()
 
-        # comps = self.update_model_components(np.ones(len(self.params), dtype=float))
-        # print (f"{comps=}", flush=True)
+        self._top_level_params: list[tuple[int, str]] = []
+        self._sub_params: list[tuple[int, str, str]] = []
+        self._dirichlet_comp: str | None = None
+        self._dirichlet_indices: list[int] = []
+
+        for i, p in enumerate(self.params):
+            if ":" not in p:
+                self._top_level_params.append((i, p))
+            else:
+                comp, key = p.split(":", 1)
+                if "dirichlet" in key:
+                    self._dirichlet_comp = comp
+                    self._dirichlet_indices.append(i)
+                else:
+                    self._sub_params.append((i, comp, key))
+
+        self._mirror_pairs = [
+            (k.split(":", 1), v.split(":", 1)) for k, v in self.mirror_pars.items()
+        ]
+        if self._dirichlet_comp is not None:
+            self._dirichlet_r = np.empty(len(self._dirichlet_indices), dtype=float)
+
         self.spec_wavs = spec_wavs
         self.model_kwargs = model_kwargs
 
@@ -745,15 +765,9 @@ class BagpipesSpecGenerator(object):
         # Find the dimensionality of the fit
         self.ndim = len(self.params)
 
-    def update_model_components(
-        self,
-        param: ArrayLike,
-    ) -> dict:
+    def update_model_components(self, param: ArrayLike) -> dict:
         """
-        Generate a model object with the current parameters.
-
-        Originally from `bagpipes.fitting.fitted_model`, modified to allow
-        for running in parallel (no attributes overwritten).
+        Update a model object with the current parameters.
 
         Parameters
         ----------
@@ -765,55 +779,25 @@ class BagpipesSpecGenerator(object):
         dict
             The updated components for a model galaxy.
         """
+        comps = self.model_components
 
-        new_components = deepcopy(self.model_components)
+        for i, key in self._top_level_params:
+            comps[key] = param[i]
 
-        dirichlet_comps = []
+        for i, comp, key in self._sub_params:
+            comps[comp][key] = param[i]
 
-        # Substitute values of fit params from param into model_comp.
-        for i in range(len(self.params)):
-            split = self.params[i].split(":")
-            if len(split) == 1:
-                new_components[self.params[i]] = param[i]
+        for (dst_c, dst_k), (src_c, src_k) in self._mirror_pairs:
+            comps[dst_c][dst_k] = comps[src_c][src_k]
 
-            elif len(split) == 2:
-                if "dirichlet" in split[1]:
-                    if split[0] not in dirichlet_comps:
-                        dirichlet_comps.append(split[0])
+        if self._dirichlet_comp is not None:
+            comp_dict = comps[self._dirichlet_comp]
+            for j, idx in enumerate(self._dirichlet_indices):
+                self._dirichlet_r[j] = param[idx]
+            comp_dict["r"] = self._dirichlet_r
+            comp_dict["tx"] = dirichlet(self._dirichlet_r, comp_dict["alpha"])
 
-                else:
-                    new_components[split[0]][split[1]] = param[i]
-
-        # Set any mirror params to the value of the relevant fit param.
-        for key in list(self.mirror_pars):
-            split_par = key.split(":")
-            split_val = self.mirror_pars[key].split(":")
-            fit_val = new_components[split_val[0]][split_val[1]]
-            new_components[split_par[0]][split_par[1]] = fit_val
-
-        # Deal with any Dirichlet distributed parameters.
-        if len(dirichlet_comps) > 0:
-            comp = dirichlet_comps[0]
-            n_bins = 0
-            for i in range(len(self.params)):
-                split = self.params[i].split(":")
-                if (split[0] == comp) and ("dirichlet" in split[1]):
-                    n_bins += 1
-
-            new_components[comp]["r"] = np.zeros(n_bins)
-
-            j = 0
-            for i in range(len(self.params)):
-                split = self.params[i].split(":")
-                if (split[0] == comp) and "dirichlet" in split[1]:
-                    new_components[comp]["r"][j] = param[i]
-                    j += 1
-
-            tx = dirichlet(new_components[comp]["r"], new_components[comp]["alpha"])
-
-            new_components[comp]["tx"] = tx
-
-        return new_components
+        return comps
 
     def sample_spec(
         self,
