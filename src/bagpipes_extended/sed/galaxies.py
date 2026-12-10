@@ -1,6 +1,7 @@
 """Modified functions for observed and model galaxies."""
 
 import os
+import time
 from collections.abc import Callable
 from copy import deepcopy
 
@@ -47,62 +48,52 @@ def mod_calculate_derived_quantities(self):
     nth percentile formation times.
     """
 
-    self.stellar_mass = np.log10(np.sum(self.live_frac_grid * self.ceh.grid))
+    live_mass_by_z = np.sum(self.live_frac_grid * self.ceh.grid, axis=1)
+    total_live_mass = np.sum(live_mass_by_z)
+    self.stellar_mass = np.log10(total_live_mass)
+    self.mass_weighted_zmet = (
+        np.dot(live_mass_by_z, config.metallicities) / total_live_mass
+    )
+
     self.formed_mass = np.log10(np.sum(self.ceh.grid))
 
+    mass_bins = self.sfh * self.age_widths
+    total_formed = np.sum(mass_bins)
+
     age_mask = self.ages < config.sfr_timescale
-    self.sfr = np.sum(self.sfh[age_mask] * self.age_widths[age_mask])
-    self.sfr /= self.age_widths[age_mask].sum()
+    self.sfr = np.sum(mass_bins[age_mask]) / self.age_widths[age_mask].sum()
 
     # ssfr and nsfr: if sfr=0, set as nan to avoid divide by 0 warning
     if self.sfr == 0:
         self.ssfr = np.nan
         self.nsfr = np.nan
     else:
-        self.ssfr = np.log10(self.sfr) - self.stellar_mass
-        self.nsfr = np.log10(self.sfr * self.age_of_universe) - self.stellar_mass
-
-    self.mass_weighted_age = np.sum(self.sfh * self.age_widths * self.ages)
-    self.mass_weighted_age /= np.sum(self.sfh * self.age_widths)
+        log_sfr = np.log10(self.sfr)
+        self.ssfr = log_sfr - self.stellar_mass
+        self.nsfr = log_sfr + np.log10(self.age_of_universe) - self.stellar_mass
 
     # Explicitly calculate SFR_10 and SFR_100 (in case the latter is changed in
     # config.py)
     age_mask_10 = self.ages < 10**7
-    self.sfr10 = np.sum(self.sfh[age_mask_10] * self.age_widths[age_mask_10])
-    self.sfr10 /= self.age_widths[age_mask_10].sum()
+    self.sfr10 = np.sum(mass_bins[age_mask_10]) / self.age_widths[age_mask_10].sum()
 
     age_mask_100 = self.ages < 10**8
-    self.sfr100 = np.sum(self.sfh[age_mask_100] * self.age_widths[age_mask_100])
-    self.sfr100 /= self.age_widths[age_mask_100].sum()
+    self.sfr100 = np.sum(mass_bins[age_mask_100]) / self.age_widths[age_mask_100].sum()
 
     # Calculate nth percentile formation time
-    perc = 90
-    cum_sfh = np.cumsum(self.sfh * self.age_widths) / np.sum(self.sfh * self.age_widths)
-    self.tform10 = (
-        self.age_of_universe
-        - self.ages[np.argmin(np.abs(cum_sfh - (100 - 10) / 100.0))]
-    ) * 10**-9
-    self.tform50 = (
-        self.age_of_universe
-        - self.ages[np.argmin(np.abs(cum_sfh - (100 - 50) / 100.0))]
-    ) * 10**-9
-    self.tform90 = (
-        self.age_of_universe
-        - self.ages[np.argmin(np.abs(cum_sfh - (100 - 90) / 100.0))]
-    ) * 10**-9
-    # self.tform_percentile = self.ages[np.argmin(np.abs(cum_sfh - (100 - perc)/100.))]  # In years
+    self.mass_weighted_age = np.dot(mass_bins, self.ages) / total_formed
+    cum_sfh = np.cumsum(mass_bins) / total_formed
+    idx10, idx50, idx90 = np.clip(
+        np.searchsorted(cum_sfh, [0.9, 0.5, 0.1]), 0, self.ages.size - 1
+    )
+    self.tform10 = (self.age_of_universe - self.ages[idx10]) * 1e-9
+    self.tform50 = (self.age_of_universe - self.ages[idx50]) * 1e-9
+    self.tform90 = (self.age_of_universe - self.ages[idx90]) * 1e-9
 
-    self.mass_weighted_zmet = np.sum(self.live_frac_grid * self.ceh.grid, axis=1)
-    self.mass_weighted_zmet /= np.sum(self.live_frac_grid * self.ceh.grid)
-    self.mass_weighted_zmet *= config.metallicities
-    self.mass_weighted_zmet = np.sum(self.mass_weighted_zmet)
+    self.tform = (self.age_of_universe - self.mass_weighted_age) * 1e-9
+    self.mass_weighted_age *= 1e-9
 
-    self.tform = self.age_of_universe - self.mass_weighted_age
-
-    self.tform *= 10**-9
-    self.mass_weighted_age *= 10**-9
-
-    mass_assembly = np.cumsum(self.sfh[::-1] * self.age_widths[::-1])[::-1]
+    mass_assembly = np.cumsum(mass_bins[::-1])[::-1]
     tunivs = self.age_of_universe - self.ages
     mean_sfrs = mass_assembly / tunivs
     normed_sfrs = np.zeros_like(self.sfh)
@@ -115,6 +106,11 @@ def mod_calculate_derived_quantities(self):
     else:
         quench_ind = np.argmax(normed_sfrs > 0.1)
         self.tquench = tunivs[quench_ind] * 10**-9
+
+
+bagpipes_star_formation_history._calculate_derived_quantities = (
+    mod_calculate_derived_quantities
+)
 
 
 def mod_get_advanced_quantities(self):
@@ -137,83 +133,84 @@ def mod_get_advanced_quantities(self):
         phot_units=self.galaxy.out_units,
     )
 
+    self.fitted_model.model_galaxy = self.model_galaxy
+
     all_names = ["photometry", "spectrum", "spectrum_full", "uvj", "indices"]
 
     all_model_keys = dir(self.model_galaxy)
     quantity_names = [q for q in all_names if q in all_model_keys]
 
-    for q in quantity_names:
-        size = getattr(self.model_galaxy, q).shape[0]
-        self.samples[q] = np.zeros((self.n_samples, size))
+    comps = self.fitted_model.model_components
+    has_phot = bool(self.galaxy.photometry_exists)
+    has_lines = self.galaxy.line_labels is not None
+    has_dla = "dla" in comps
+    has_dust = "dust" in comps
+    has_nebular = "nebular" in comps
+    has_calib = "calib" in comps
+    has_gp_noise = "noise" in comps and comps["noise"]["type"].startswith("GP")
 
-    if self.galaxy.photometry_exists:
+    if has_phot:
         self.samples["chisq_phot"] = np.zeros(self.n_samples)
 
-    if self.galaxy.line_labels is not None:
+    if has_lines:
         self.samples["chisq_lines"] = np.zeros(self.n_samples)
 
-    if "dla" in list(self.fitted_model.model_components):
+    if has_dla:
         size = self.model_galaxy.spectrum_full.shape[0]
         self.samples["dla_transmission"] = np.zeros((self.n_samples, size))
 
-    if "dust" in list(self.fitted_model.model_components):
+    if has_dust:
         size = self.model_galaxy.spectrum_full.shape[0]
         self.samples["dust_curve"] = np.zeros((self.n_samples, size))
 
-    if "nebular" in list(self.fitted_model.model_components):
-        blank_arrays = [np.zeros(self.n_samples) for i in range(len(config.line_names))]
-        line_post_dict = dict(zip(config.line_names, blank_arrays))
-        self.samples["line_fluxes"] = line_post_dict
+    if has_nebular:
+        self.samples["line_fluxes"] = {
+            name: np.zeros(self.n_samples) for name in config.line_names
+        }
 
-    if "calib" in list(self.fitted_model.model_components):
+    if has_calib:
         size = self.model_galaxy.spectrum.shape[0]
         self.samples["calib"] = np.zeros((self.n_samples, size))
 
-    if "noise" in list(self.fitted_model.model_components):
-        type = self.fitted_model.model_components["noise"]["type"]
-        if type.startswith("GP"):
-            size = self.model_galaxy.spectrum.shape[0]
-            self.samples["noise"] = np.zeros((self.n_samples, size))
+    if has_gp_noise:
+        size = self.model_galaxy.spectrum.shape[0]
+        self.samples["noise"] = np.zeros((self.n_samples, size))
 
+    model_gal = self.fitted_model.model_galaxy
     for i in range(self.n_samples):
         param = self.samples2d[self.indices[i], :]
-        self.fitted_model._update_model_components(param)
+        # lnlike internally calls self._update_model_components(param)
         self.fitted_model.lnlike(param)
 
-        if self.galaxy.photometry_exists:
+        if has_phot:
             self.samples["chisq_phot"][i] = self.fitted_model.chisq_phot
 
-        if self.galaxy.line_labels is not None:
+        if has_lines:
             self.samples["chisq_lines"][i] = self.fitted_model.chisq_lines
 
-        if "dla" in list(self.fitted_model.model_components):
-            dla_trans = self.fitted_model.model_galaxy.dla_trans
-            self.samples["dla_transmission"][i] = dla_trans
+        if has_dla:
+            self.samples["dla_transmission"][i] = model_gal.dla_trans
 
-        if "dust" in list(self.fitted_model.model_components):
-            dust_curve = self.fitted_model.model_galaxy.dust_atten.A_cont
-            self.samples["dust_curve"][i] = dust_curve
+        if has_dust:
+            self.samples["dust_curve"][i] = model_gal.dust_atten.A_cont
 
-        if "nebular" in list(self.fitted_model.model_components):
+        if has_nebular:
+            line_fluxes = model_gal.line_fluxes
+            line_samples = self.samples["line_fluxes"]
             for key in config.line_names:
-                line_flux = self.fitted_model.model_galaxy.line_fluxes[key]
-                self.samples["line_fluxes"][key][i] = line_flux
+                line_samples[key][i] = line_fluxes[key]
 
-        if "calib" in list(self.fitted_model.model_components):
+        if has_calib:
             self.samples["calib"][i] = self.fitted_model.calib.model
 
-        if "noise" in list(self.fitted_model.model_components):
-            type = self.fitted_model.model_components["noise"]["type"]
-            if type.startswith("GP"):
-                self.samples["noise"][i] = self.fitted_model.noise.mean()
+        if has_gp_noise:
+            self.samples["noise"][i] = self.fitted_model.noise.mean()
 
         for q in quantity_names:
             if q == "spectrum":
-                spectrum = getattr(self.fitted_model.model_galaxy, q)[:, 1]
-                self.samples[q][i] = spectrum
-                continue
-
-            self.samples[q][i] = getattr(self.fitted_model.model_galaxy, q)
+                self.samples[q][i] = model_gal.spectrum[:, 1]
+            else:
+                self.samples[q][i] = getattr(model_gal, q)
 
 
 posterior.get_advanced_quantities = mod_get_advanced_quantities
@@ -227,7 +224,7 @@ def mod_get_basic_quantities(self):
     spectral model.
     """
 
-    if "stellar_mass" in list(self.samples):
+    if "stellar_mass" in self.samples:
         return
 
     self.fitted_model._update_model_components(self.samples2d[0, :])
@@ -254,14 +251,16 @@ def mod_get_basic_quantities(self):
         self.samples[q] = np.zeros(self.n_samples)
 
     self.samples["sfh"] = np.zeros((self.n_samples, self.sfh.ages.shape[0]))
-
     quantity_names += ["sfh"]
 
     for i in range(self.n_samples):
         param = self.samples2d[self.indices[i], :]
         self.fitted_model._update_model_components(param)
         self.sfh.update(self.fitted_model.model_components)
-        mod_calculate_derived_quantities(self.sfh)
+        # In Bagpipes 1.3.6 update() runs _calculate_derived_quantities(); in 1.5.0
+        # update() clears cached derived attributes so we compute them once here.
+        if "stellar_mass" not in self.sfh.__dict__:
+            mod_calculate_derived_quantities(self.sfh)
 
         for q in quantity_names:
             self.samples[q][i] = getattr(self.sfh, q)
@@ -593,17 +592,16 @@ class FitObj(bagpipes_fit_obj):
 
         # If a posterior file already exists load it.
         if os.path.exists(self.fname[:-1] + ".h5"):
-            file = h5py.File(self.fname[:-1] + ".h5", "r")
-
             self.posterior = posterior(self.galaxy, run=run, n_samples=n_posterior)
 
-            fit_info_str = file.attrs["fit_instructions"]
-            self.fit_instructions = parse_fit_instructions(fit_info_str)
+            with h5py.File(self.fname[:-1] + ".h5", "r") as file:
+                fit_info_str = file.attrs["fit_instructions"]
+                self.fit_instructions = parse_fit_instructions(fit_info_str)
 
-            for k in file.keys():
-                self.results[k] = np.array(file[k])
-                if np.sum(self.results[k].shape) == 1:
-                    self.results[k] = self.results[k][0]
+                for k in file.keys():
+                    self.results[k] = np.array(file[k])
+                    if np.sum(self.results[k].shape) == 1:
+                        self.results[k] = self.results[k][0]
 
             if rank == 0:
                 print("\nResults loaded from " + self.fname[:-1] + ".h5\n")
