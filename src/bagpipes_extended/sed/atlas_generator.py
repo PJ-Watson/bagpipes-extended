@@ -69,6 +69,13 @@ def init_worker(
         Arguments required to initialise `~bagpipes.fitting.prior`.
     """
 
+    try:
+        from threadpoolctl import threadpool_limits
+
+        threadpool_limits(limits=1)
+    except ImportError:
+        pass
+
     global shm_init_params, shared_init_params
     shm_init_params = shared_memory.SharedMemory(
         name=shared_init_params_name, create=False

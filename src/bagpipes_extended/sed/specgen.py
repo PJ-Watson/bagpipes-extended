@@ -9,6 +9,7 @@ from functools import partial
 import bagpipes
 import numpy as np
 from bagpipes import config, filters, utils
+from bagpipes.fitting.prior import dirichlet
 from bagpipes.input.spectral_indices import measure_index
 from bagpipes.models import chemical_enrichment_history
 from bagpipes.models import model_galaxy as BagpipesModelGalaxy
@@ -67,10 +68,7 @@ class ExtendedSFH(BagpipesSFH):
         for i in range(len(self.components)):
 
             name = self.components[i]
-            func = self.components[i]
-
-            if name not in dir(self):
-                func = name[:-1]
+            func = self.component_funcs[i]
 
             self.component_sfrs[name] = np.zeros_like(self.ages)
             self.component_weights[name] = np.zeros_like(config.age_sampling)
@@ -86,20 +84,26 @@ class ExtendedSFH(BagpipesSFH):
 
             # Sum up contributions to each age bin to create SSP weights
             weights = self.component_sfrs[name] * self.age_widths
-            self.component_weights[name] = np.histogram(
-                self.ages, bins=config.age_bins, weights=weights
-            )[0]
+            weights = weights[self.age_bin_mask]
+            self.component_weights[name] = np.bincount(
+                self.age_bin_inds,
+                weights=weights,
+                minlength=config.age_bins.shape[0] - 1,
+            )
+
         # Check no stars formed before the Big Bang.
         if self.sfh[self.ages > self.age_of_universe].max() > 0.0:
             self.unphysical = True
+            return
 
         # ceh: Chemical enrichment history object
         self.ceh = chemical_enrichment_history(
             self.model_components, self.component_weights
         )
 
-        if not fast_spec_only:
-            self._calculate_derived_quantities()
+        # Clear derived quantities so they are recalculated when accessed
+        for name in BagpipesSFH.derived_quantities:
+            self.__dict__.pop(name, None)
 
 
 class ExtendedModelGalaxy(BagpipesModelGalaxy):
@@ -170,6 +174,13 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         # Calculate the optimal wavelength sampling for the model.
         self.wavelengths = self._get_wavelength_sampling()
 
+        # Weights for trapezium-rule integrals over wavelength, so that
+        # np.trapezoid(y, x=self.wavelengths) = self._trap_weights @ y
+        dwavs = np.diff(self.wavelengths)
+        self._trap_weights = np.zeros_like(self.wavelengths)
+        self._trap_weights[:-1] += dwavs / 2.0
+        self._trap_weights[1:] += dwavs / 2.0
+
         # Resample the filter curves onto wavelengths.
         if filt_list is not None:
             self.filter_set.resample_filter_curves(self.wavelengths)
@@ -199,6 +210,8 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
             self.nebular = nebular(
                 self.wavelengths, model_components["nebular"]["velshift"]
             )
+
+            self._setup_line_photometry(model_components["nebular"]["velshift"])
 
             if "metallicity" in list(model_components["nebular"]):
                 self.neb_sfh = ExtendedSFH(model_components)
@@ -255,23 +268,24 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
 
         self.model_comp = model_components
         self.sfh.update(model_components, fast_spec_only)
-        if self.dust_atten:
-            self.dust_atten.update(model_components["dust"])
         if self.agn_dust_atten:
             self.agn_dust_atten.update(model_components["agn_dust"])
 
         # If the SFH is unphysical do not caclulate the full spectrum
         if self.sfh.unphysical:
-            warnings.warn(
-                "The requested model includes stars which formed "
-                "before the Big Bang, no spectrum generated.",
-                RuntimeWarning,
-            )
+            if not fast_spec_only:
+                warnings.warn(
+                    "The requested model includes stars which formed "
+                    "before the Big Bang, no spectrum generated.",
+                    RuntimeWarning,
+                )
 
             self.spectrum_full = np.zeros_like(self.wavelengths)
-            self.uvj = np.zeros(3)
 
         else:
+            if self.dust_atten:
+                self.dust_atten.update(model_components["dust"])
+
             self._calculate_full_spectrum(
                 model_components,
                 cont_only=cont_only,
@@ -313,10 +327,16 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         if not fast_spec_only:
 
             if self.filt_list is not None:
-                self._calculate_photometry(model_components["redshift"])
+                # The photometry of an unphysical model without an AGN is
+                # zero, so skip integrating over the filter curves.
+                if self.sfh.unphysical and not self.agn:
+                    self.photometry = np.squeeze(np.zeros(len(self.filt_list)))
 
-            if not self.sfh.unphysical:
-                self._calculate_uvj_mags()
+                else:
+                    self._calculate_photometry(model_components["redshift"])
+
+            # UVJ magnitudes are calculated when first accessed (see below).
+            self._uvj = None
 
             # Deal with any spectral index calculations.
             if self.index_list is not None:
@@ -400,6 +420,9 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
                 grid, t_bc, model_comp["nebular"]["logU"]
             )
 
+            # Line luminosities before attenuation (for the photometry)
+            line_lum = np.copy(em_lines)
+
             spectrum_bc[self.wavelengths < 912.0] *= fesc
             spectrum_bc += self.nebular.spectrum(
                 grid, t_bc, model_comp["nebular"]["logU"]
@@ -407,26 +430,24 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
 
         # Add attenuation due to stellar birth clouds.
         if self.dust_atten:
-            dust_flux = 0.0  # Total attenuated flux for energy balance.
+            # Transmission due to the diffuse ISM, 10**(-Av*A_cont/2.5),
+            # (np.exp is much faster than 10** for arrays).
+            Av_fact = -np.log(10.0) * model_comp["dust"]["Av"] / 2.5
+            trans = np.exp(Av_fact * self.dust_atten.A_cont)
 
             # Add extra attenuation to birth clouds.
             eta = 1.0
+            bc_trans = trans
             if "eta" in list(model_comp["dust"]):
                 eta = model_comp["dust"]["eta"]
                 bc_Av_reduced = (eta - 1.0) * model_comp["dust"]["Av"]
                 if self.dust_atten.type == "VW07":
-                    bc_trans_red = 10 ** (
-                        -bc_Av_reduced * self.dust_atten.A_cont_bc / 2.5
+                    bc_trans = trans * np.exp(
+                        (eta - 1.0) * Av_fact * self.dust_atten.A_cont_bc
                     )
+
                 else:
-                    bc_trans_red = 10 ** (-bc_Av_reduced * self.dust_atten.A_cont / 2.5)
-
-                spectrum_bc_dust = spectrum_bc * bc_trans_red
-                dust_flux += np.trapezoid(
-                    spectrum_bc - spectrum_bc_dust, x=self.wavelengths
-                ) * (1.0 - fesc)
-
-                spectrum_bc = spectrum_bc_dust
+                    bc_trans = np.exp(eta * Av_fact * self.dust_atten.A_cont)
 
             # Attenuate emission line fluxes.
             if self.dust_atten.type == "VW07":
@@ -445,24 +466,17 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
 
         # Add attenuation due to the diffuse ISM.
         if self.dust_atten:
-            trans = 10 ** (-model_comp["dust"]["Av"] * self.dust_atten.A_cont / 2.5)
             dust_spectrum = spectrum * trans
-            dust_spectrum_bc = spectrum_bc * trans
+            dust_spectrum_bc = spectrum_bc * bc_trans
 
-            dust_flux += np.trapezoid(spectrum - dust_spectrum, x=self.wavelengths)
-            dust_flux += np.trapezoid(
-                spectrum_bc - dust_spectrum_bc, x=self.wavelengths
-            ) * (1.0 - fesc)
+            # Total attenuated flux for energy balance.
+            dust_flux = self._trap_weights @ (
+                spectrum - dust_spectrum
+            ) + self._trap_weights @ (spectrum_bc - dust_spectrum_bc) * (1.0 - fesc)
 
-            spectrum = (
-                dust_spectrum
-                + dust_spectrum_bc * (1.0 - fesc)
-                + spectrum_bc_f100 * fesc
-            )
+            self.spectrum_bc = dust_spectrum_bc * (1.0 - fesc) + spectrum_bc_f100 * fesc
 
-            self.spectrum_bc = (spectrum_bc * trans) * (
-                1.0 - fesc
-            ) + spectrum_bc_f100 * fesc
+            spectrum = dust_spectrum + self.spectrum_bc
 
             # Add dust emission.
             qpah, umin, gamma = 2.0, 1.0, 0.01
@@ -481,10 +495,33 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         else:
             spectrum += spectrum_bc * (1.0 - fesc) + spectrum_bc_f100 * fesc
 
-        spectrum *= self.igm.trans(model_comp["redshift"])
+        igm_trans = self.igm.trans(model_comp["redshift"])
+        spectrum *= igm_trans
 
         if self.dust_atten:
-            self.spectrum_bc *= self.igm.trans(model_comp["redshift"])
+            self.spectrum_bc *= igm_trans
+
+        # Attenuation of the emission lines as placed on the wavelength
+        # grid (at their pixels) and at their exact wavelengths, for the
+        # exact emission line photometry (see _setup_line_photometry).
+        if self.nebular:
+            lps = (
+                (self._line_phot,)
+                if fast_spec_only
+                else (self._line_phot, self._line_phot_uvj)
+            )
+            for lp in lps:
+                if lp is None:
+                    continue
+
+                pix_trans = igm_trans[lp["ind"]]
+                if self.dust_atten:
+                    pix_trans = pix_trans * bc_trans[lp["ind"]]
+
+                lp["pix_lum"] = line_lum[lp["sel"]] * (1.0 - fesc) * pix_trans
+                lp["exact_lum"] = em_lines[lp["sel"]] * lp["igm"].trans(
+                    model_comp["redshift"]
+                )
 
         if "dla" in list(model_comp):
             if "redshift" in list(model_comp["dla"]):
@@ -509,6 +546,23 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
             if self.dust_atten:
                 self.spectrum_bc *= self.dla_trans
 
+            if self.nebular:
+                for lp in [self._line_phot, self._line_phot_uvj]:
+                    if lp is None:
+                        continue
+
+                    lp["pix_lum"] = lp["pix_lum"] * self.dla_trans[lp["ind"]]
+                    z_dla = model_comp["dla"].get("redshift", model_comp["redshift"])
+                    lines_DLA_rest = (
+                        lp["wavs"] * (1.0 + model_comp["redshift"]) / (1.0 + z_dla)
+                    )
+                    lp["exact_lum"] = lp["exact_lum"] * dla_trans(
+                        lines_DLA_rest,
+                        N_HI=10 ** model_comp["dla"]["logN_HI"],
+                        T=model_comp["dla"]["T"],
+                        b_turb=model_comp["dla"].get("b_turb", 0.0),
+                    )
+
         # Convert from luminosity to observed flux at redshift z.
         self.lum_flux = 1.0
         if model_comp["redshift"] > 0.0:
@@ -527,6 +581,9 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
             self.lum_flux = 4 * np.pi * ldist_cm**2
 
         spectrum /= self.lum_flux * (1.0 + model_comp["redshift"])
+        self._spec_conv = (
+            3.826 * 10**33 / (self.lum_flux * (1.0 + model_comp["redshift"]))
+        )
 
         if self.dust_atten:
             self.spectrum_bc /= self.lum_flux * (1.0 + model_comp["redshift"])
@@ -779,7 +836,10 @@ class BagpipesSpecGenerator(object):
         dict
             The updated components for a model galaxy.
         """
-        comps = self.model_components
+        comps = {
+            k: v.copy() if isinstance(v, dict) else v
+            for k, v in self.model_components.items()
+        }
 
         for i, key in self._top_level_params:
             comps[key] = param[i]
@@ -899,7 +959,10 @@ class BagpipesSpecGenerator(object):
             fast_spec_only=fast_spec_only,
         )
         if fast_spec_only:
-            self.model_gal._calculate_photometry(new_comps["redshift"])
+            if self.model_gal.sfh.unphysical and not self.model_gal.agn:
+                self.model_gal.photometry = np.zeros(len(self.model_gal.filt_list))
+            else:
+                self.model_gal._calculate_photometry(new_comps["redshift"])
 
         if return_sfh_unphysical:
             return np.asarray(

@@ -14,6 +14,7 @@ from bagpipes.input.galaxy import galaxy as bagpipes_galaxy
 from bagpipes.input.spectral_indices import measure_index
 from bagpipes.models import model_galaxy as bagpipes_model_galaxy
 from bagpipes.models import star_formation_history as bagpipes_star_formation_history
+from bagpipes.utils import parse_fit_instructions
 from numpy.typing import ArrayLike
 
 # detect if run through mpiexec/mpirun
@@ -310,7 +311,7 @@ class ObsGalaxy(bagpipes_galaxy):
     load_line_fluxes : function or str, optional
         Load observed line fluxes for a galaxy. The function should
         return a list of line labels in Cloudy format, as well as an
-        array with a column of flux values in erg/s/cm^2/AA and a column
+        array with a column of flux values in erg/s/cm^2 and a column
         of corresponding uncertainties in the same units. It is not
         recommended to use this functionality at the same time as loading
         and fitting observed spectroscopic data with the code.
@@ -597,10 +598,7 @@ class FitObj(bagpipes_fit_obj):
             self.posterior = posterior(self.galaxy, run=run, n_samples=n_posterior)
 
             fit_info_str = file.attrs["fit_instructions"]
-            fit_info_str = fit_info_str.replace("array", "np.array")
-            fit_info_str = fit_info_str.replace("float", "np.float")
-            fit_info_str = fit_info_str.replace("np.np.", "np.")
-            self.fit_instructions = eval(fit_info_str)
+            self.fit_instructions = parse_fit_instructions(fit_info_str)
 
             for k in file.keys():
                 self.results[k] = np.array(file[k])

@@ -25,6 +25,7 @@ import h5py
 import numpy as np
 from astropy.table import Table
 from bagpipes.fitting.prior import dirichlet, prior
+from bagpipes.utils import parse_fit_instructions
 from numpy.typing import ArrayLike
 from tqdm import tqdm
 
@@ -727,13 +728,10 @@ class AtlasFitter:
         """
         with h5py.File(atlas_path, "r") as file:
             fit_info_str = file.attrs["fit_instructions"]
-            fit_info_str = fit_info_str.replace("numpy.", "")
-            fit_info_str = fit_info_str.replace("np.", "")
-            fit_info_str = fit_info_str.replace("array", "np.array")
-            fit_info_str = fit_info_str.replace("float", "np.float")
-            if eval(fit_info_str) != self.fit_instructions:
+            fit_info = parse_fit_instructions(fit_info_str)
+            if fit_info != self.fit_instructions:
                 err_text = ""
-                for k, v in eval(fit_info_str).items():
+                for k, v in fit_info.items():
                     if type(v) is dict:
                         for kk, vv in v.items():
                             if not vv == self.fit_instructions.get(k, {}).get(kk):
@@ -748,10 +746,8 @@ class AtlasFitter:
                 raise ValueError(f"Fit instructions do not match:\n{err_text}")
 
             model_kwargs_str = file.attrs["model_kwargs"]
-            model_kwargs_str = model_kwargs_str.replace("array", "np.array")
-            model_kwargs_str = model_kwargs_str.replace("float", "np.float")
 
-            self.model_kwargs = eval(model_kwargs_str)
+            self.model_kwargs = parse_fit_instructions(model_kwargs_str)
 
             model_atlas = np.array(file["model_atlas"])
             physical_idx = (model_atlas[:, -1] != 1.0) & (
