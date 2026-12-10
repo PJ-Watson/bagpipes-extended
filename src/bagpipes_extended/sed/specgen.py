@@ -24,15 +24,16 @@ from bagpipes.models.stellar_model import stellar
 # Grizli is much faster, but shouldn't be a required dependency
 try:
     from grizli.utils_numba.interp import interp_conserve_c as interp_conserve_flux
-except:
+except Exception:
     from spectres import spectres
 
     interp_conserve_flux = partial(spectres, fill=0.0)
 
 from numpy.typing import ArrayLike
-from tqdm import tqdm
 
 __all__ = ["ExtendedSFH", "ExtendedModelGalaxy", "air_to_vac", "BagpipesSpecGenerator"]
+
+_LOG10_OVER_25 = np.log(10.0) / 2.5
 
 
 class ExtendedSFH(BagpipesSFH):
@@ -57,12 +58,17 @@ class ExtendedSFH(BagpipesSFH):
         self.model_components = model_components
         self.redshift = self.model_components["redshift"]
 
-        self.sfh = np.zeros_like(self.ages)  # Star-formation history
+        if hasattr(self, "sfh") and self.sfh is not None:
+            self.sfh.fill(0.0)
+        else:
+            self.sfh = np.zeros_like(self.ages)
 
         self.unphysical = False
         self.age_of_universe = 10**9 * np.interp(
             self.redshift, utils.z_array, utils.age_at_z
         )
+
+        n_age_bins = config.age_bins.shape[0] - 1
 
         # Calculate the star-formation history for each of the components.
         for i in range(len(self.components)):
@@ -70,36 +76,44 @@ class ExtendedSFH(BagpipesSFH):
             name = self.components[i]
             func = self.component_funcs[i]
 
-            self.component_sfrs[name] = np.zeros_like(self.ages)
-            self.component_weights[name] = np.zeros_like(config.age_sampling)
+            sfr_arr = self.component_sfrs.get(name)
+            if sfr_arr is None:
+                sfr_arr = np.zeros_like(self.ages)
+                self.component_sfrs[name] = sfr_arr
+            else:
+                sfr_arr.fill(0.0)
 
-            getattr(self, func)(self.component_sfrs[name], self.model_components[name])
+            getattr(self, func)(sfr_arr, self.model_components[name])
 
             # Normalise to the correct mass.
-            mass_norm = np.sum(self.component_sfrs[name] * self.age_widths)
-            desired_mass = 10 ** self.model_components[name]["massformed"]
+            weights = sfr_arr * self.age_widths
+            mass_norm = np.sum(weights)
+            scale = (10.0 ** self.model_components[name]["massformed"]) / mass_norm
 
-            self.component_sfrs[name] *= desired_mass / mass_norm
-            self.sfh += self.component_sfrs[name]
+            sfr_arr *= scale
+            weights *= scale
+            self.sfh += sfr_arr
 
             # Sum up contributions to each age bin to create SSP weights
-            weights = self.component_sfrs[name] * self.age_widths
-            weights = weights[self.age_bin_mask]
             self.component_weights[name] = np.bincount(
                 self.age_bin_inds,
-                weights=weights,
-                minlength=config.age_bins.shape[0] - 1,
+                weights=weights[self.age_bin_mask],
+                minlength=n_age_bins,
             )
 
         # Check no stars formed before the Big Bang.
-        if self.sfh[self.ages > self.age_of_universe].max() > 0.0:
+        u_idx = int(np.searchsorted(self.ages, self.age_of_universe, side="right"))
+        if u_idx < self.ages.size and np.any(self.sfh[u_idx:] > 0.0):
             self.unphysical = True
             return
 
         # ceh: Chemical enrichment history object
-        self.ceh = chemical_enrichment_history(
-            self.model_components, self.component_weights
-        )
+        if hasattr(self, "ceh") and hasattr(self.ceh, "update"):
+            self.ceh.update(self.model_components, self.component_weights)
+        else:
+            self.ceh = chemical_enrichment_history(
+                self.model_components, self.component_weights
+            )
 
         # Clear derived quantities so they are recalculated when accessed
         for name in BagpipesSFH.derived_quantities:
@@ -123,9 +137,9 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         column of wavelengths in angstroms followed by a column of
         transmitted fraction values. Only required if photometric output
         is desired.
-    spec_wavs : array,optional
+    spec_wavs : array, optional
         An array of wavelengths at which spectral fluxes should be
-        returned. Only required of spectroscopic output is desired.
+        returned. Only required if spectroscopic output is desired.
     spec_units : str, optional
         The units the output spectrum will be returned in. Default is
         "ergscma" for ergs per second per centimetre squared per
@@ -135,7 +149,11 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         "ergscma" for ergs per second per centimetre squared per
         angstrom, can also be set to "mujy" for microjanskys.
     index_list : list, optional
-        A list of dicts containining definitions for spectral indices.
+        A list of dicts containing definitions for spectral indices.
+    exact_line_phot : bool, optional
+        Whether to compute exact emission-line placement corrections during
+        photometric integration (added in Bagpipes 1.5.0), by default
+        ``True``.
     """
 
     def __init__(
@@ -146,6 +164,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         spec_units="ergscma",
         phot_units="ergscma",
         index_list=None,
+        exact_line_phot: bool = True,
     ):
 
         if (spec_wavs is not None) and (index_list is not None):
@@ -173,6 +192,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
 
         # Calculate the optimal wavelength sampling for the model.
         self.wavelengths = self._get_wavelength_sampling()
+        self._lyc_idx = int(np.searchsorted(self.wavelengths, 912.0))
 
         # Weights for trapezium-rule integrals over wavelength, so that
         # np.trapezoid(y, x=self.wavelengths) = self._trap_weights @ y
@@ -185,13 +205,8 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         if filt_list is not None:
             self.filter_set.resample_filter_curves(self.wavelengths)
 
-        # Set up a filter_set for calculating rest-frame UVJ magnitudes.
-        uvj_filt_list = np.loadtxt(
-            utils.install_dir + "/filters/UVJ.filt_list", dtype="str"
-        )
-
-        self.uvj_filter_set = filters.filter_set(uvj_filt_list)
-        self.uvj_filter_set.resample_filter_curves(self.wavelengths)
+        # Lazy-loaded filter_set for calculating rest-frame UVJ magnitudes.
+        self._uvj_filter_set = None
 
         # Create relevant physical models.
         self.sfh = ExtendedSFH(model_components)
@@ -202,8 +217,10 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         self.agn_dust_atten = False
         self.dust_emission = False
         self.agn = False
+        self._line_phot = None
+        self._line_phot_uvj = None
 
-        if "nebular" in list(model_components):
+        if "nebular" in model_components:
             if "velshift" not in model_components["nebular"]:
                 model_components["nebular"]["velshift"] = 0.0
 
@@ -211,26 +228,49 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
                 self.wavelengths, model_components["nebular"]["velshift"]
             )
 
-            self._setup_line_photometry(model_components["nebular"]["velshift"])
+            if exact_line_phot and hasattr(self, "_setup_line_photometry"):
+                self._setup_line_photometry(model_components["nebular"]["velshift"])
 
-            if "metallicity" in list(model_components["nebular"]):
+            if "metallicity" in model_components["nebular"]:
                 self.neb_sfh = ExtendedSFH(model_components)
 
-        if "dust" in list(model_components):
+        if "dust" in model_components:
             self.dust_emission = dust_emission(self.wavelengths)
             self.dust_atten = dust_attenuation(
                 self.wavelengths, model_components["dust"]
             )
 
-        if "agn_dust" in list(model_components):
+        if "agn_dust" in model_components:
             self.agn_dust_atten = dust_attenuation(
                 self.wavelengths, model_components["agn_dust"]
             )
 
-        if "agn" in list(model_components):
+        if "agn" in model_components:
             self.agn = agn(self.wavelengths)
 
         self.update(model_components)
+
+    @property
+    def uvj_filter_set(self) -> filters.filter_set:
+        """
+        The loaded and resampled UVJ filter curves.
+
+        Returns
+        -------
+        filters.filter_set
+            The bagpipes `filter_set` instance containing the UVJ curves.
+        """
+        if self._uvj_filter_set is None:
+            uvj_filt_list = np.loadtxt(
+                utils.install_dir + "/filters/UVJ.filt_list", dtype="str"
+            )
+            self._uvj_filter_set = filters.filter_set(uvj_filt_list)
+            self._uvj_filter_set.resample_filter_curves(self.wavelengths)
+        return self._uvj_filter_set
+
+    @uvj_filter_set.setter
+    def uvj_filter_set(self, value):  # numpydoc ignore=GL08
+        self._uvj_filter_set = value
 
     def update(
         self,
@@ -263,7 +303,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         fast_spec_only : bool, optional
             Only perform the operations necessary to generate a model
             spectrum (i.e. do not calculate derived quantities). By
-            default False.
+            default ``True``.
         """
 
         self.model_comp = model_components
@@ -271,7 +311,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         if self.agn_dust_atten:
             self.agn_dust_atten.update(model_components["agn_dust"])
 
-        # If the SFH is unphysical do not caclulate the full spectrum
+        # If the SFH is unphysical do not calculate the full spectrum
         if self.sfh.unphysical:
             if not fast_spec_only:
                 warnings.warn(
@@ -303,10 +343,9 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
             agn_spec *= self.igm.trans(self.model_comp["redshift"])
 
             if self.agn_dust_atten:
-                agn_trans = 10 ** (
-                    -self.model_comp["agn_dust"]["Av"]
+                agn_trans = np.exp(
+                    (-_LOG10_OVER_25 * self.model_comp["agn_dust"]["Av"])
                     * self.agn_dust_atten.A_cont
-                    / 2.5
                 )
                 agn_spec *= agn_trans
 
@@ -335,7 +374,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
                 else:
                     self._calculate_photometry(model_components["redshift"])
 
-            # UVJ magnitudes are calculated when first accessed (see below).
+            # UVJ magnitudes are calculated when first accessed.
             self._uvj = None
 
             # Deal with any spectral index calculations.
@@ -351,7 +390,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
     def _calculate_full_spectrum(
         self,
         model_comp: dict,
-        cont_only: bool = True,
+        cont_only: bool = False,
         rm_line: list[str] | str | None = None,
         fast_spec_only: bool = True,
     ):
@@ -381,130 +420,144 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         fast_spec_only : bool, optional
             Only perform the operations necessary to generate a model
             spectrum (i.e. do not calculate derived quantities). By
-            default False.
+            default ``True``.
         """
 
-        t_bc = 0.01
+        t_bc = model_comp.get("t_bc", 0.01)
         fesc = 0.0
 
-        if "t_bc" in list(model_comp):
-            t_bc = model_comp["t_bc"]
-
         spectrum_bc, spectrum = self.stellar.spectrum(self.sfh.ceh.grid, t_bc)
-        em_lines = np.zeros(config.line_wavs.shape)
 
-        # keep a copy of original BC spectrum for later (i.e., fesc=100%)
-        spectrum_bc_f100 = np.copy(spectrum_bc)
-
-        if self.nebular and not cont_only:
-            grid = np.copy(self.sfh.ceh.grid)
-
-            # adding picket fence fesc
-            if "fesc" in list(model_comp["nebular"]):
-                fesc = model_comp["nebular"]["fesc"]
-
+        has_neb = bool(self.nebular) and not cont_only
+        if has_neb:
+            neb_comp_in = model_comp["nebular"]
+            if "fesc" in neb_comp_in:
+                fesc = neb_comp_in["fesc"]
                 if not (0.0 <= fesc <= 1.0):
                     raise ValueError("fesc must be between 0 and 1.")
 
-            if "metallicity" in list(model_comp["nebular"]):
-                nebular_metallicity = model_comp["nebular"]["metallicity"]
-                neb_comp = deepcopy(model_comp)
-                for comp in list(neb_comp):
-                    if isinstance(neb_comp[comp], dict):
-                        neb_comp[comp]["metallicity"] = nebular_metallicity
+        # Only copy the unattenuated BC spectrum when fesc > 0
+        spectrum_bc_f100 = np.copy(spectrum_bc) if fesc > 0.0 else None
+
+        need_lines = (
+            (not fast_spec_only)
+            or (self.spec_wavs is not None)
+            or (
+                has_neb
+                and (self._line_phot is not None or self._line_phot_uvj is not None)
+            )
+        )
+        em_lines = np.zeros(config.line_wavs.shape) if need_lines else None
+
+        if has_neb:
+            grid = self.sfh.ceh.grid
+
+            if "metallicity" in neb_comp_in:
+                nebular_metallicity = neb_comp_in["metallicity"]
+                neb_comp = {
+                    k: v.copy() if isinstance(v, dict) else v
+                    for k, v in model_comp.items()
+                }
+                for val in neb_comp.values():
+                    if isinstance(val, dict):
+                        val["metallicity"] = nebular_metallicity
 
                 self.neb_sfh.update(neb_comp, fast_spec_only)
                 grid = self.neb_sfh.ceh.grid
 
-            em_lines += self.nebular.line_fluxes(
-                grid, t_bc, model_comp["nebular"]["logU"]
-            )
+            logU = neb_comp_in["logU"]
+            if need_lines:
+                em_lines += self.nebular.line_fluxes(grid, t_bc, logU)
+                # Line luminosities before attenuation (for exact line photometry)
+                line_lum = np.copy(em_lines)
 
-            # Line luminosities before attenuation (for the photometry)
-            line_lum = np.copy(em_lines)
+            if fesc < 1.0:
+                spectrum_bc[: self._lyc_idx] *= fesc
+            spectrum_bc += self.nebular.spectrum(grid, t_bc, logU)
 
-            spectrum_bc[self.wavelengths < 912.0] *= fesc
-            spectrum_bc += self.nebular.spectrum(
-                grid, t_bc, model_comp["nebular"]["logU"]
-            )
-
-        # Add attenuation due to stellar birth clouds.
+        # Add attenuation due to stellar birth clouds and diffuse ISM.
         if self.dust_atten:
-            # Transmission due to the diffuse ISM, 10**(-Av*A_cont/2.5),
-            # (np.exp is much faster than 10** for arrays).
-            Av_fact = -np.log(10.0) * model_comp["dust"]["Av"] / 2.5
+            dust_comp = model_comp["dust"]
+            Av = dust_comp["Av"]
+            Av_fact = -_LOG10_OVER_25 * Av
             trans = np.exp(Av_fact * self.dust_atten.A_cont)
 
-            # Add extra attenuation to birth clouds.
             eta = 1.0
             bc_trans = trans
-            if "eta" in list(model_comp["dust"]):
-                eta = model_comp["dust"]["eta"]
-                bc_Av_reduced = (eta - 1.0) * model_comp["dust"]["Av"]
+            if "eta" in dust_comp:
+                eta = dust_comp["eta"]
+                bc_Av_reduced = (eta - 1.0) * Av
                 if self.dust_atten.type == "VW07":
                     bc_trans = trans * np.exp(
                         (eta - 1.0) * Av_fact * self.dust_atten.A_cont_bc
                     )
-
                 else:
                     bc_trans = np.exp(eta * Av_fact * self.dust_atten.A_cont)
 
             # Attenuate emission line fluxes.
-            if self.dust_atten.type == "VW07":
-                Av = model_comp["dust"]["Av"]
-                # Apply birth cloud attenuation first
-                em_lines *= 10 ** (-bc_Av_reduced * self.dust_atten.A_line_bc / 2.5)
-                # Then apply general ISM attenuation
-                em_lines *= 10 ** (-Av * self.dust_atten.A_line_ism / 2.5)
+            if need_lines:
+                if self.dust_atten.type == "VW07":
+                    em_lines *= np.exp(
+                        (-_LOG10_OVER_25 * bc_Av_reduced) * self.dust_atten.A_line_bc
+                    )
+                    em_lines *= np.exp(Av_fact * self.dust_atten.A_line_ism)
+                else:
+                    bc_Av = eta * Av
+                    em_lines *= np.exp(
+                        (-_LOG10_OVER_25 * bc_Av) * self.dust_atten.A_line
+                    )
 
-            else:
-                bc_Av = eta * model_comp["dust"]["Av"]
-                em_lines *= 10 ** (-bc_Av * self.dust_atten.A_line / 2.5)
+        if need_lines and fesc > 0.0:
+            em_lines *= 1.0 - fesc
 
-        # Track fesc on line fluxes before (potentially) adding diff dust
-        em_lines = em_lines * (1.0 - fesc)
-
-        # Add attenuation due to the diffuse ISM.
+        # Add attenuation due to the diffuse ISM and dust emission.
         if self.dust_atten:
             dust_spectrum = spectrum * trans
             dust_spectrum_bc = spectrum_bc * bc_trans
 
-            # Total attenuated flux for energy balance.
-            dust_flux = self._trap_weights @ (
-                spectrum - dust_spectrum
-            ) + self._trap_weights @ (spectrum_bc - dust_spectrum_bc) * (1.0 - fesc)
+            if fesc == 0.0:
+                dust_flux = self._trap_weights @ (
+                    (spectrum - dust_spectrum) + (spectrum_bc - dust_spectrum_bc)
+                )
+                spec_bc_atten = dust_spectrum_bc
+            else:
+                one_minus_fesc = 1.0 - fesc
+                dust_flux = self._trap_weights @ (
+                    (spectrum - dust_spectrum)
+                    + (spectrum_bc - dust_spectrum_bc) * one_minus_fesc
+                )
+                spec_bc_atten = (
+                    dust_spectrum_bc * one_minus_fesc + spectrum_bc_f100 * fesc
+                )
 
-            self.spectrum_bc = dust_spectrum_bc * (1.0 - fesc) + spectrum_bc_f100 * fesc
+            spectrum = dust_spectrum + spec_bc_atten
+            if not fast_spec_only:
+                self.spectrum_bc = spec_bc_atten
 
-            spectrum = dust_spectrum + self.spectrum_bc
-
-            # Add dust emission.
-            qpah, umin, gamma = 2.0, 1.0, 0.01
-            if "qpah" in list(model_comp["dust"]):
-                qpah = model_comp["dust"]["qpah"]
-
-            if "umin" in list(model_comp["dust"]):
-                umin = model_comp["dust"]["umin"]
-
-            if "gamma" in list(model_comp["dust"]):
-                gamma = model_comp["dust"]["gamma"]
+            qpah = dust_comp.get("qpah", 2.0)
+            umin = dust_comp.get("umin", 1.0)
+            gamma = dust_comp.get("gamma", 0.01)
 
             spectrum += dust_flux * self.dust_emission.spectrum(qpah, umin, gamma)
 
-        # if no diffuse dust is added, just add birth cloud spectrum to spectrum.
         else:
-            spectrum += spectrum_bc * (1.0 - fesc) + spectrum_bc_f100 * fesc
+            if fesc == 0.0:
+                spectrum += spectrum_bc
+            else:
+                spectrum += spectrum_bc * (1.0 - fesc) + spectrum_bc_f100 * fesc
 
-        igm_trans = self.igm.trans(model_comp["redshift"])
+        z = model_comp["redshift"]
+        igm_trans = self.igm.trans(z)
         spectrum *= igm_trans
 
-        if self.dust_atten:
+        if self.dust_atten and not fast_spec_only:
             self.spectrum_bc *= igm_trans
 
         # Attenuation of the emission lines as placed on the wavelength
         # grid (at their pixels) and at their exact wavelengths, for the
         # exact emission line photometry (see _setup_line_photometry).
-        if self.nebular:
+        lps = ()
+        if has_neb:
             lps = (
                 (self._line_phot,)
                 if fast_spec_only
@@ -519,86 +572,68 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
                     pix_trans = pix_trans * bc_trans[lp["ind"]]
 
                 lp["pix_lum"] = line_lum[lp["sel"]] * (1.0 - fesc) * pix_trans
-                lp["exact_lum"] = em_lines[lp["sel"]] * lp["igm"].trans(
-                    model_comp["redshift"]
-                )
+                lp["exact_lum"] = em_lines[lp["sel"]] * lp["igm"].trans(z)
 
-        if "dla" in list(model_comp):
-            if "redshift" in list(model_comp["dla"]):
+        if "dla" in model_comp:
+            dla_comp = model_comp["dla"]
+            if "redshift" in dla_comp:
                 wavelengths_DLA_rest = (
-                    self.wavelengths
-                    * (1.0 + model_comp["redshift"])
-                    / (1.0 + model_comp["dla"]["redshift"])
+                    self.wavelengths * (1.0 + z) / (1.0 + dla_comp["redshift"])
                 )
             else:
                 wavelengths_DLA_rest = self.wavelengths
+
             self.dla_trans = dla_trans(
                 wavelengths_DLA_rest,
-                N_HI=10 ** model_comp["dla"]["logN_HI"],
-                T=model_comp["dla"]["T"],
-                b_turb=(
-                    model_comp["dla"]["b_turb"]
-                    if "b_turb" in list(model_comp["dla"])
-                    else 0.0
-                ),
+                N_HI=10 ** dla_comp["logN_HI"],
+                T=dla_comp["T"],
+                b_turb=dla_comp.get("b_turb", 0.0),
             )
             spectrum *= self.dla_trans
-            if self.dust_atten:
+            if self.dust_atten and not fast_spec_only:
                 self.spectrum_bc *= self.dla_trans
 
-            if self.nebular:
-                for lp in [self._line_phot, self._line_phot_uvj]:
+            if has_neb:
+                for lp in lps:
                     if lp is None:
                         continue
 
                     lp["pix_lum"] = lp["pix_lum"] * self.dla_trans[lp["ind"]]
-                    z_dla = model_comp["dla"].get("redshift", model_comp["redshift"])
-                    lines_DLA_rest = (
-                        lp["wavs"] * (1.0 + model_comp["redshift"]) / (1.0 + z_dla)
-                    )
+                    z_dla = dla_comp.get("redshift", z)
+                    lines_DLA_rest = lp["wavs"] * (1.0 + z) / (1.0 + z_dla)
                     lp["exact_lum"] = lp["exact_lum"] * dla_trans(
                         lines_DLA_rest,
-                        N_HI=10 ** model_comp["dla"]["logN_HI"],
-                        T=model_comp["dla"]["T"],
-                        b_turb=model_comp["dla"].get("b_turb", 0.0),
+                        N_HI=10 ** dla_comp["logN_HI"],
+                        T=dla_comp["T"],
+                        b_turb=dla_comp.get("b_turb", 0.0),
                     )
 
         # Convert from luminosity to observed flux at redshift z.
         self.lum_flux = 1.0
-        if model_comp["redshift"] > 0.0:
+        if z > 0.0:
             ldist_cm = (
                 3.086
                 * 10**24
                 * np.interp(
-                    model_comp["redshift"],
+                    z,
                     utils.z_array,
                     utils.ldist_at_z,
                     left=0,
                     right=0,
                 )
             )
-
             self.lum_flux = 4 * np.pi * ldist_cm**2
 
-        spectrum /= self.lum_flux * (1.0 + model_comp["redshift"])
-        self._spec_conv = (
-            3.826 * 10**33 / (self.lum_flux * (1.0 + model_comp["redshift"]))
-        )
+        self._spec_conv = 3.826 * 10**33 / (self.lum_flux * (1.0 + z))
+        spectrum *= self._spec_conv
 
-        if self.dust_atten:
-            self.spectrum_bc /= self.lum_flux * (1.0 + model_comp["redshift"])
+        if self.dust_atten and not fast_spec_only:
+            self.spectrum_bc *= self._spec_conv
 
-        em_lines /= self.lum_flux
-
-        # convert to erg/s/A/cm^2, or erg/s/A if redshift = 0.
-        spectrum *= 3.826 * 10**33
-
-        if self.dust_atten:
-            self.spectrum_bc *= 3.826 * 10**33
-
-        em_lines *= 3.826 * 10**33
-
-        self.line_fluxes = dict(zip(config.line_names, em_lines))
+        if need_lines:
+            em_lines *= (3.826 * 10**33) / self.lum_flux
+            if (not fast_spec_only) or (self.spec_wavs is not None):
+                self.line_fluxes = dict(zip(config.line_names, em_lines))
 
         self.spectrum_full = spectrum
 
@@ -610,12 +645,11 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         resamples onto the specified set of observed wavelengths.
         It has been modified to use vacuum wavelengths before the final
         resampling stage.
-
         """
 
         zplusone = model_comp["redshift"] + 1.0
 
-        if "veldisp" in list(model_comp):
+        if "veldisp" in model_comp:
             vres = 3 * 10**5 / config.R_spec / 2.0
             sigma_pix = model_comp["veldisp"] / vres
             k_size = 4 * int(sigma_pix + 1)
@@ -631,7 +665,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
             spectrum = self.spectrum_full
             redshifted_wavs = zplusone * self.wavelengths
 
-        if "R_curve" in list(model_comp):
+        if "R_curve" in model_comp:
             oversample = 4  # Number of samples per FWHM at resolution R
             new_wavs = self._get_R_curve_wav_sampling(oversample=oversample)
 
@@ -677,12 +711,12 @@ def air_to_vac(wavelength: ArrayLike) -> ArrayLike:
 
     wav = np.array(wavelength, copy=True)
 
-    sigma2 = (1 / (wav / 1e4)) ** 2
-
-    refr = 1 + 1e-6 * (287.6155 + 1.62887 * sigma2 + 0.01360 * sigma2**2)
-
     # Only convert above 2000A
-    wav[wav > 2e3] *= refr[wav > 2e3]
+    mask = wav > 2e3
+    wav_opt = wav[mask]
+    sigma2 = (1e4 / wav_opt) ** 2
+    refr = 1.0 + 1e-6 * (287.6155 + 1.62887 * sigma2 + 0.01360 * sigma2**2)
+    wav[mask] = wav_opt * refr
 
     return wav
 
@@ -748,9 +782,7 @@ class BagpipesSpecGenerator(object):
         self.model_kwargs = model_kwargs
 
         self.model_gal = None
-        # self.model_gal = ExtendedModelGalaxy(
-        #     comps, spec_wavs=self.spec_wavs, **model_kwargs
-        # )
+        self._phot_out: np.ndarray | None = None
 
     def _process_fit_instructions(self) -> None:
         """
@@ -768,15 +800,14 @@ class BagpipesSpecGenerator(object):
         self.mirror_pars = {}  # Params which mirror a fitted param
 
         # Flatten the input fit_instructions dictionary.
-        for key in list(self.fit_instructions):
-            if not isinstance(self.fit_instructions[key], dict):
+        for key, val in self.fit_instructions.items():
+            if not isinstance(val, dict):
                 all_keys.append(key)
-                all_vals.append(self.fit_instructions[key])
-
+                all_vals.append(val)
             else:
-                for sub_key in list(self.fit_instructions[key]):
-                    all_keys.append(key + ":" + sub_key)
-                    all_vals.append(self.fit_instructions[key][sub_key])
+                for sub_key, sub_val in val.items():
+                    all_keys.append(f"{key}:{sub_key}")
+                    all_vals.append(sub_val)
 
         # Sort the resulting lists alphabetically by parameter name.
         indices = np.argsort(all_keys)
@@ -786,25 +817,25 @@ class BagpipesSpecGenerator(object):
         # Find parameters to be fitted and extract their priors.
         for i in range(len(all_vals)):
             # R_curve cannot be fitted and is either unset or must be a 2D numpy array
-            if not all_keys[i] == "R_curve":
+            if all_keys[i] != "R_curve":
                 if isinstance(all_vals[i], tuple):
                     self.params.append(all_keys[i])
                     self.limits.append(all_vals[i])  # Limits on prior.
 
                     # Prior probability densities between these limits.
                     prior_key = all_keys[i] + "_prior"
-                    if prior_key in list(all_keys):
+                    if prior_key in all_keys:
                         self.pdfs.append(all_vals[all_keys.index(prior_key)])
-
                     else:
                         self.pdfs.append("uniform")
 
                     # Any hyper-parameters of these prior distributions.
                     self.hyper_params.append({})
-                    for i in range(len(all_keys)):
-                        if all_keys[i].startswith(prior_key + "_"):
-                            hyp_key = all_keys[i][len(prior_key) + 1 :]
-                            self.hyper_params[-1][hyp_key] = all_vals[i]
+                    prefix = prior_key + "_"
+                    for j in range(len(all_keys)):
+                        if all_keys[j].startswith(prefix):
+                            hyp_key = all_keys[j][len(prefix) :]
+                            self.hyper_params[-1][hyp_key] = all_vals[j]
 
                 # Find any parameters which mirror the value of a fit param.
                 if all_vals[i] in all_keys:
@@ -813,8 +844,8 @@ class BagpipesSpecGenerator(object):
                 if all_vals[i] == "dirichlet":
                     n = all_vals[all_keys.index(all_keys[i][:-6])]
                     comp = all_keys[i].split(":")[0]
-                    for j in range(1, n):
-                        self.params.append(comp + ":dirichletr" + str(j))
+                    for k in range(1, n):
+                        self.params.append(f"{comp}:dirichletr{k}")
                         self.pdfs.append("uniform")
                         self.limits.append((0.0, 1.0))
                         self.hyper_params.append({})
@@ -964,9 +995,12 @@ class BagpipesSpecGenerator(object):
             else:
                 self.model_gal._calculate_photometry(new_comps["redshift"])
 
+        phot = self.model_gal.photometry
         if return_sfh_unphysical:
-            return np.asarray(
-                [*self.model_gal.photometry, float(self.model_gal.sfh.unphysical)]
-            )
-        else:
-            return np.asarray([*self.model_gal.photometry])
+            if self._phot_out is None:
+                self._phot_out = np.empty(phot.size + 1, dtype=float)
+            self._phot_out[:-1] = phot
+            self._phot_out[-1] = float(self.model_gal.sfh.unphysical)
+            return self._phot_out.copy()
+
+        return np.array(phot, copy=True)
