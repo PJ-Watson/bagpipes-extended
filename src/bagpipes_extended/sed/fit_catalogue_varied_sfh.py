@@ -200,11 +200,27 @@ class fit_catalogue(bagpipes_fit_catalogue):
         self.cat = None
         self.vars = None
 
+        # Layout of the saved catalogue file, set once it has been written
+        # in full, after which rows are updated in place (see _save_catalogue).
+        self._cat_layout = None
+
+        # IDs of objects which failed to fit (when using mpi_serial).
+        self.failed = []
+
         if rank == 0:
             utils.make_dirs(run=run)
 
-    def _fit_object(
-        self, ID, verbose=False, n_live=400, use_MPI=True, sampler="multinest", pool=1
+    def _run_fit(
+        self,
+        ID,
+        verbose=False,
+        n_live=400,
+        use_MPI=True,
+        sampler="multinest",
+        pool=1,
+        n_particles=None,
+        device=None,
+        dtype=None,
     ):
         """Fit the specified object and update the catalogue."""
 
@@ -243,144 +259,140 @@ class fit_catalogue(bagpipes_fit_catalogue):
             verbose=verbose, n_live=n_live, use_MPI=use_MPI, sampler=sampler, pool=pool
         )
 
-        if rank == 0:
-            # print(self.fit_instructions)
-            if self.vars is None:
-                self._setup_vars()
+    def _get_catalogue_row(self, ID):
+        """Run any analysis function and plotting for the most recently
+        fitted object, and return its row of the output catalogue as a
+        dictionary of column names and values."""
 
-            if self.cat is None:
-                self._setup_catalogue()
+        # print(self.fit_instructions)
+        if self.vars is None:
+            self._setup_vars()
 
-            if self.analysis_function is not None:
-                self.analysis_function(self.obj_fit)
+        if self.analysis_function is not None:
+            self.analysis_function(self.obj_fit)
 
-            # Make plots if necessary
-            if self.make_plots:
-                self.obj_fit.plot_spectrum_posterior()
-                self.obj_fit.plot_corner()
-                self.obj_fit.plot_1d_posterior()
-                self.obj_fit.plot_sfh_posterior()
+        # Make plots if necessary
+        if self.make_plots:
+            self.obj_fit.plot_spectrum_posterior()
+            self.obj_fit.plot_corner()
+            self.obj_fit.plot_1d_posterior()
+            self.obj_fit.plot_sfh_posterior()
 
-                if self.mujy_plot:
-                    mujy_summary_plot(self.obj_fit)
+            if self.mujy_plot:
+                mujy_summary_plot(self.obj_fit)
 
-                if "calib" in list(self.obj_fit.fitted_model.fit_instructions):
-                    self.obj_fit.plot_calibration()
+            if "calib" in list(self.obj_fit.fitted_model.fit_instructions):
+                self.obj_fit.plot_calibration()
 
-            # Add fitting results to output catalogue
-            # Avoid calculating advanced quantities if already done for plots
-            if self.full_catalogue and not (
-                "spectrum_full" in list(self.obj_fit.posterior.samples)
-            ):
-                self.obj_fit.posterior.get_advanced_quantities()
+        # Add fitting results to output catalogue
+        # Avoid calculating advanced quantities if already done for plots
+        if self.full_catalogue and not (
+            "spectrum_full" in list(self.obj_fit.posterior.samples)
+        ):
+            self.obj_fit.posterior.get_advanced_quantities()
 
-            samples = self.obj_fit.posterior.samples
+        samples = self.obj_fit.posterior.samples
 
-            for v in self.vars:
+        row = {}
 
-                if v == "UV_colour":
-                    values = samples["uvj"][:, 0] - samples["uvj"][:, 1]
+        for v in self.vars:
 
-                elif v == "VJ_colour":
-                    values = samples["uvj"][:, 1] - samples["uvj"][:, 2]
+            if v == "UV_colour":
+                values = samples["uvj"][:, 0] - samples["uvj"][:, 1]
 
-                else:
-                    values = samples[v]
+            elif v == "VJ_colour":
+                values = samples["uvj"][:, 1] - samples["uvj"][:, 2]
 
-                self.cat.loc[ID, v + "_16"] = np.percentile(values, 16)
-                self.cat.loc[ID, v + "_50"] = np.percentile(values, 50)
-                self.cat.loc[ID, v + "_84"] = np.percentile(values, 84)
+            else:
+                values = samples[v]
 
-            results = self.obj_fit.results
-            self.cat.loc[ID, "log_evidence"] = results["lnz"]
-            self.cat.loc[ID, "log_evidence_err"] = results["lnz_err"]
+            row[v + "_16"] = np.percentile(values, 16)
+            row[v + "_50"] = np.percentile(values, 50)
+            row[v + "_84"] = np.percentile(values, 84)
 
-            if self.full_catalogue and self.photometry_exists:
+        results = self.obj_fit.results
+        row["log_evidence"] = results["lnz"]
+        row["log_evidence_err"] = results["lnz_err"]
 
-                if self.load_line_fluxes is not None:
+        if self.full_catalogue and self.photometry_exists:
 
-                    samples["chisq_tot"] = (
-                        samples["chisq_phot"] + samples["chisq_lines"]
-                    )
+            if self.load_line_fluxes is not None:
 
-                    min_idx = np.argmin(samples["chisq_tot"])
-                    self.cat.loc[ID, "chisq_tot"] = np.min(samples["chisq_tot"])
+                samples["chisq_tot"] = samples["chisq_phot"] + samples["chisq_lines"]
 
-                    self.cat.loc[ID, "chisq_lines"] = samples["chisq_lines"][min_idx]
-                    n_lines = np.sum(self.galaxy.line_fluxes[:, 0] != 0.0)
+                min_idx = np.argmin(samples["chisq_tot"])
+                row["chisq_tot"] = np.min(samples["chisq_tot"])
 
-                    self.cat.loc[ID, "n_lines"] = n_lines
+                row["chisq_lines"] = samples["chisq_lines"][min_idx]
+                n_lines = np.sum(self.galaxy.line_fluxes[:, 0] != 0.0)
 
-                    self.cat.loc[ID, "chisq_phot"] = samples["chisq_phot"][min_idx]
+                row["n_lines"] = n_lines
 
-                else:
-                    self.cat.loc[ID, "chisq_phot"] = np.min(samples["chisq_phot"])
+                row["chisq_phot"] = samples["chisq_phot"][min_idx]
 
-                n_bands = np.sum(self.galaxy.photometry[:, 1] != 0.0)
+            else:
+                row["chisq_phot"] = np.min(samples["chisq_phot"])
 
-                self.cat.loc[ID, "n_bands"] = n_bands
+            n_bands = np.sum(self.galaxy.photometry[:, 1] != 0.0)
 
-                if "continuity" in self.fit_instructions:
-                    for i, bin_edge_i in enumerate(
-                        self.fit_instructions["continuity"].get("bin_edges", [])
-                    ):
-                        self.cat.loc[ID, f"bin_edge_{i}"] = bin_edge_i
-                elif "contvz" in self.fit_instructions:
-                    try:
-                        med_z = np.percentile(samples["redshift"], 50)
-                    except:
-                        med_z = self.cat.loc[ID, "input_redshift"]
+            row["n_bands"] = n_bands
 
-                    age_univ = np.floor(
-                        10**9 * np.interp(med_z, utils.z_array, utils.age_at_z)
-                    )
-                    bin_edges_low = np.atleast_1d(
-                        np.array(
-                            self.fit_instructions["contvz"].get("bin_edges_low", [0])
-                        )
-                    )
+            if "continuity" in self.fit_instructions:
+                for i, bin_edge_i in enumerate(
+                    self.fit_instructions["continuity"].get("bin_edges", [])
+                ):
+                    row[f"bin_edge_{i}"] = bin_edge_i
+            elif "contvz" in self.fit_instructions:
+                try:
+                    med_z = np.percentile(samples["redshift"], 50)
+                except:
+                    med_z = row["input_redshift"]
 
-                    if self.fit_instructions["contvz"].get("bin_frac_high") is not None:
-                        bin_edges_high = (
-                            np.atleast_1d(
-                                np.array(
-                                    [
-                                        self.fit_instructions["contvz"].get(
-                                            "bin_frac_high"
-                                        ),
-                                        1.0,
-                                    ]
-                                )
-                            )
-                            * age_univ
-                            * 10 ** (-6)
-                        )
-                    else:
-                        bin_edges_high = np.atleast_1d(
+                age_univ = np.floor(
+                    10**9 * np.interp(med_z, utils.z_array, utils.age_at_z)
+                )
+                bin_edges_low = np.atleast_1d(
+                    np.array(self.fit_instructions["contvz"].get("bin_edges_low", [0]))
+                )
+
+                if self.fit_instructions["contvz"].get("bin_frac_high") is not None:
+                    bin_edges_high = (
+                        np.atleast_1d(
                             np.array(
-                                self.fit_instructions["contvz"].get(
-                                    "bin_edges_high", [0]
-                                )
+                                [
+                                    self.fit_instructions["contvz"].get(
+                                        "bin_frac_high"
+                                    ),
+                                    1.0,
+                                ]
                             )
-                        ) + age_univ * 10 ** (-6)
-                    n_bins = self.fit_instructions["contvz"].get("n_bins", 7)
+                        )
+                        * age_univ
+                        * 10 ** (-6)
+                    )
+                else:
+                    bin_edges_high = np.atleast_1d(
+                        np.array(
+                            self.fit_instructions["contvz"].get("bin_edges_high", [0])
+                        )
+                    ) + age_univ * 10 ** (-6)
+                n_bins = self.fit_instructions["contvz"].get("n_bins", 7)
 
-                    bin_edges = np.concatenate(
-                        [
-                            bin_edges_low,
-                            np.geomspace(
-                                bin_edges_low[-1],
-                                bin_edges_high[0],
-                                num=n_bins
-                                - len(bin_edges_low)
-                                - len(bin_edges_high)
-                                + 3,
-                            )[1:-1],
-                            bin_edges_high,
-                        ]
-                    ).astype(int)
-                    for i, bin_edge_i in enumerate(bin_edges):
-                        self.cat.loc[ID, f"bin_edge_{i}"] = bin_edge_i
+                bin_edges = np.concatenate(
+                    [
+                        bin_edges_low,
+                        np.geomspace(
+                            bin_edges_low[-1],
+                            bin_edges_high[0],
+                            num=n_bins - len(bin_edges_low) - len(bin_edges_high) + 3,
+                        )[1:-1],
+                        bin_edges_high,
+                    ]
+                ).astype(int)
+                for i, bin_edge_i in enumerate(bin_edges):
+                    row[f"bin_edge_{i}"] = bin_edge_i
+
+        return row
 
     def _setup_vars(self):
         """Set up list of variables to go in the output catalogue."""

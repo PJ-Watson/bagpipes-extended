@@ -149,6 +149,10 @@ def mod_get_advanced_quantities(self):
     has_calib = "calib" in comps
     has_gp_noise = "noise" in comps and comps["noise"]["type"].startswith("GP")
 
+    for q in quantity_names:
+        size = getattr(self.model_galaxy, q).shape[0]
+        self.samples[q] = np.zeros((self.n_samples, size))
+
     if has_phot:
         self.samples["chisq_phot"] = np.zeros(self.n_samples)
 
