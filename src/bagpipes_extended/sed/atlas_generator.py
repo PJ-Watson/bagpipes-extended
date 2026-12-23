@@ -173,7 +173,8 @@ def worker_process_batch(bounds: tuple[int, int]) -> int:
 
         # Update the shared memory array of parameters
         shared_init_params[idx] = param_vector
-        shared_model_atlas[idx] = spec_generator.sample_phot(param_vector)
+        # shared_model_atlas[idx] = spec_generator.sample_phot(param_vector)
+        spec_generator.sample_phot(param_vector, out=shared_model_atlas[idx])
 
         if shared_derived_atlas is not None:
             _extract_sfh_derived(

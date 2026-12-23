@@ -161,3 +161,4 @@ cython_debug/
 #.idea/
 
 array_ops.c
+api/

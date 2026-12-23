@@ -7,13 +7,14 @@ clarity, and any use of this module should cite
 `Carnall+18 <https://ui.adsabs.harvard.edu/abs/2018MNRAS.480.4379C>`__.
 """
 
+import atexit
 import contextlib
 import multiprocessing
 import os
+import zlib
 from copy import deepcopy
-from functools import partial
 from itertools import repeat
-from multiprocessing import Pool, cpu_count, shared_memory
+from multiprocessing import cpu_count, shared_memory
 from multiprocessing.managers import SharedMemoryManager
 from os import PathLike
 from pathlib import Path
@@ -24,13 +25,22 @@ import bagpipes
 import h5py
 import numpy as np
 from astropy.table import Table
-from bagpipes.fitting.prior import dirichlet, prior
+from bagpipes import filters
 from bagpipes.utils import parse_fit_instructions
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike, NDArray
 from tqdm import tqdm
 
 from bagpipes_extended.c_utils import calc_scaling_and_chisq
-from bagpipes_extended.sed.specgen import BagpipesSpecGenerator, ExtendedModelGalaxy
+from bagpipes_extended.sed import (
+    _DERIVED_VAR_TO_IDX,
+    _SFH_DERIVED_SET,
+    _SFH_DERIVED_VARS,
+)
+from bagpipes_extended.sed.specgen import (
+    BagpipesSpecGenerator,
+    ExtendedModelGalaxy,
+    ExtendedSFH,
+)
 
 __all__ = ["AtlasFitter"]
 
@@ -42,14 +52,26 @@ default_min_errs = {
 }
 
 
+# Worker-process globals initialized by init_worker()
+shm_param_samples = None
+shared_param_samples: NDArray[np.float64] | None = None
+shm_model_atlas = None
+shared_model_atlas: NDArray[np.floating] | None = None
+shm_derived_atlas = None
+shared_derived_atlas: NDArray[np.float64] | None = None
+worker_spec_gen: BagpipesSpecGenerator | None = None
+_worker_cfg: dict = {}
+_threadpool_limiter = None
+
+
 @contextlib.contextmanager
-def temp_chdir(path):
+def temp_chdir(path: PathLike) -> None:
     """
     Temporarily change directory using a context manager.
 
     Parameters
     ----------
-    path : PathLike
+    path : os.PathLike
         The target directory.
     """
     _oldCWD = os.getcwd()
@@ -61,65 +83,219 @@ def temp_chdir(path):
         os.chdir(_oldCWD)
 
 
-_SFH_DERIVED_VARS = {
-    "stellar_mass",
-    "formed_mass",
-    "sfr",
-    "ssfr",
-    "nsfr",
-    "mass_weighted_age",
-    "tform",
-    "tquench",
-}
+class _FastPhotGalaxy:
+    """
+    Stand-in for `bagpipes.galaxy`, avoiding per-object filter I/O.
+
+    Parameters
+    ----------
+    ID : str
+        The unique identifier for the galaxy in the catalogue.
+    photometry : ndarray of float, shape (n_bands, 3)
+        The observed photometric data, with columns of filter effective
+        wavelength in Angstroms, flux in erg/s/cm^2/A, and flux error in
+        the same units.
+
+    Attributes
+    ----------
+    ID : str
+        The unique identifier for the galaxy.
+    photometry : ndarray of float, shape (n_bands, 3)
+        The observed photometric data array.
+    photometry_exists : bool
+        Always ``True`` for photometric-only galaxies.
+    spectrum_exists : bool
+        Always ``False`` for photometric-only galaxies.
+    index_list : None
+        Always ``None`` (spectral indices are not loaded).
+    """
+
+    __slots__ = (
+        "ID",
+        "photometry",
+        "photometry_exists",
+        "spectrum_exists",
+        "index_list",
+    )
+
+    def __init__(self, ID: str, photometry: NDArray[np.floating]) -> None:
+        self.ID = str(ID)
+        self.photometry = photometry
+        self.photometry_exists = True
+        self.spectrum_exists = False
+        self.index_list = None
+
+
+def _load_fast_phot_galaxy(
+    ID: str,
+    load_data: Callable[[str], ArrayLike],
+    eff_wavs: NDArray[np.floating],
+) -> _FastPhotGalaxy:
+    """
+    Load photometry via ``load_data(ID)`` and convert to erg/s/cm^2/A.
+
+    Parameters
+    ----------
+    ID : str
+        The unique identifier for the galaxy in the catalogue.
+    load_data : callable
+        A function which takes ``ID`` as an argument and returns a 2D array
+        of photometric fluxes and flux errors in microjanskys.
+    eff_wavs : ndarray of float, shape (n_bands,)
+        The effective wavelengths of the photometric filters in Angstroms.
+
+    Returns
+    -------
+    _FastPhotGalaxy
+        A lightweight container holding the converted photometry.
+    """
+    phot_nowavs = np.asarray(load_data(str(ID)), dtype=float)
+    conv = (1e-29 * 2.9979e18) / (eff_wavs**2)
+    photometry = np.empty((eff_wavs.size, 3), dtype=float)
+    photometry[:, 0] = eff_wavs
+    photometry[:, 1] = phot_nowavs[:, 0] * conv
+    photometry[:, 2] = phot_nowavs[:, 1] * conv
+    return _FastPhotGalaxy(ID=ID, photometry=photometry)
+
+
+def _derive_object_seed(base_seed: int | None, ID: str) -> int | None:
+    """
+    Deterministically combine a base RNG seed with an object ID.
+
+    Parameters
+    ----------
+    base_seed : int or None
+        The base random number generator seed. If ``None``, returns
+        ``None``.
+    ID : str
+        The unique identifier for the object. Integer-convertible strings
+        are added directly; arbitrary strings are hashed via CRC32.
+
+    Returns
+    -------
+    int or None
+        The derived object-specific seed, or ``None`` if ``base_seed`` is
+        ``None``.
+    """
+    if base_seed is None:
+        return None
+    try:
+        return base_seed + int(ID)
+    except (ValueError, TypeError):
+        return base_seed + zlib.crc32(str(ID).encode("utf-8"))
 
 
 def _compute_posterior_derived(
     spec_gen: BagpipesSpecGenerator,
-    samples2d: np.ndarray,
+    samples2d: NDArray[np.floating],
     params: list[str],
     vars: list[str],
-    photometry: np.ndarray | None = None,
+    photometry: NDArray[np.floating] | None = None,
     full_catalogue: bool = False,
-) -> dict[str, np.ndarray]:
-    """Evaluate derived SFH (and optional UVJ / chi^2) quantities on posterior samples."""
-    n_post = samples2d.shape[0]
+    precomputed_chisq: NDArray[np.floating] | None = None,
+) -> dict[str, NDArray[np.float64]]:
+    """
+    Evaluate derived SFH quantities on posterior samples.
+
+    Parameters
+    ----------
+    spec_gen : `BagpipesSpecGenerator`
+        The spectrum and SFH generator instance used to evaluate model
+        components.
+    samples2d : ndarray of float, shape (n_posterior, ndim)
+        The 2D array of posterior parameter samples.
+    params : list of str
+        The ordered list of fitted parameter names corresponding to columns
+        of ``samples2d``.
+    vars : list of str
+        The list of variable names to evaluate and include in the returned
+        dictionary.
+    photometry : ndarray of float, shape (n_bands, 3), optional
+        The observed photometry array with columns of effective wavelength,
+        flux, and flux error in erg/s/cm^2/A. Required if ``full_catalogue``
+        is ``True`` and ``precomputed_chisq`` is ``None``. By default
+        ``None``.
+    full_catalogue : bool, optional
+        If ``True``, also evaluate rest-frame UVJ colours and photometric
+        :math:`{\\chi^2}` values. By default ``False``.
+    precomputed_chisq : ndarray of float, shape (n_posterior,), optional
+        Precomputed photometric :math:`{\\chi^2}` values for each posterior
+        sample, avoiding full SED re-evaluation when available. By default
+        ``None``.
+
+    Returns
+    -------
+    dict of {str: ndarray of float, shape (n_posterior,)}
+        A dictionary mapping each requested variable name in ``vars`` (plus
+        ``"chisq_phot"`` when ``full_catalogue`` is ``True`` and ``photometry``
+        is provided) to its 1D array of posterior sample values.
+    """
+
     param_to_idx = {name: i for i, name in enumerate(params)}
 
     need_full_sed = full_catalogue or any(v in ("UV_colour", "VJ_colour") for v in vars)
-    derived: dict[str, np.ndarray] = {
-        v: np.empty(n_post, dtype=float)
-        for v in vars
-        if v not in param_to_idx and v not in ("UV_colour", "VJ_colour")
+    need_chisq = full_catalogue and photometry is not None and precomputed_chisq is None
+    sfh_vars = [v for v in vars if v in _SFH_DERIVED_SET and v not in param_to_idx]
+
+    # Deduplicate posterior samples (grid sampling with replacement often repeats models)
+    uniq_samples, inv = np.unique(samples2d, axis=0, return_inverse=True)
+    n_uniq = uniq_samples.shape[0]
+
+    uniq_derived: dict[str, NDArray[np.float64]] = {
+        v: np.empty(n_uniq, dtype=float) for v in sfh_vars
     }
     if need_full_sed:
-        uvj = np.empty((n_post, 3), dtype=float)
-    if full_catalogue and photometry is not None:
-        chisq_phot = np.empty(n_post, dtype=float)
+        uniq_uvj = np.empty((n_uniq, 3), dtype=float)
+    if need_chisq:
+        uniq_chisq = np.empty(n_uniq, dtype=float)
         obs_flux = photometry[:, 1]
         inv_var = 1.0 / photometry[:, 2] ** 2
 
-    # Ensure underlying ExtendedModelGalaxy exists once
-    if spec_gen.model_gal is None:
-        init_comps = spec_gen.update_model_components(samples2d[0])
-        spec_gen.model_gal = ExtendedModelGalaxy(
-            init_comps, spec_wavs=spec_gen.spec_wavs, **spec_gen.model_kwargs
-        )
-
-    gal = spec_gen.model_gal
-    for j in range(n_post):
-        comps = spec_gen.update_model_components(samples2d[j])
-        if need_full_sed:
+    if need_full_sed:
+        if spec_gen.model_gal is None:
+            init_comps = spec_gen.update_model_components(uniq_samples[0])
+            spec_gen.model_gal = ExtendedModelGalaxy(
+                init_comps, spec_wavs=spec_gen.spec_wavs, **spec_gen.model_kwargs
+            )
+        gal = spec_gen.model_gal
+        for j in range(n_uniq):
+            comps = spec_gen.update_model_components(uniq_samples[j])
             gal.update(comps, fast_spec_only=False)
-            uvj[j] = gal.uvj
-            if full_catalogue and photometry is not None:
-                chisq_phot[j] = np.sum((obs_flux - gal.photometry) ** 2 * inv_var)
-        else:
-            # Fast path: only update SFH + derived quantities, skip full SED integration
-            gal.sfh.update(comps, fast_spec_only=False)
+            uniq_uvj[j] = gal.uvj
+            if need_chisq:
+                uniq_chisq[j] = np.sum((obs_flux - gal.photometry) ** 2 * inv_var)
 
-        for v in derived:
-            if v in _SFH_DERIVED_VARS:
-                derived[v][j] = getattr(gal.sfh, v)
+            if gal.sfh.unphysical:
+                for v in sfh_vars:
+                    uniq_derived[v][j] = np.nan
+            else:
+                for v in sfh_vars:
+                    uniq_derived[v][j] = getattr(gal.sfh, v)
+    elif sfh_vars:
+        # Lightweight path: instantiate ExtendedSFH directly without SPS/nebular/filter grids
+        if spec_gen.model_gal is not None:
+            sfh = spec_gen.model_gal.sfh
+        else:
+            sfh = getattr(spec_gen, "_sfh_only", None)
+            if sfh is None:
+                init_comps = spec_gen.update_model_components(uniq_samples[0])
+                sfh = ExtendedSFH(init_comps)
+                spec_gen._sfh_only = sfh
+
+        for j in range(n_uniq):
+            comps = spec_gen.update_model_components(uniq_samples[j])
+            sfh.update(comps, fast_spec_only=False)
+            if sfh.unphysical:
+                for v in sfh_vars:
+                    uniq_derived[v][j] = np.nan
+            else:
+                for v in sfh_vars:
+                    uniq_derived[v][j] = getattr(sfh, v)
+
+    # Map unique evaluations back to the full posterior sample array
+    derived: dict[str, NDArray[np.float64]] = {
+        v: arr[inv] for v, arr in uniq_derived.items()
+    }
 
     # Populate fitted parameter columns directly from samples2d
     for v, idx in param_to_idx.items():
@@ -127,55 +303,89 @@ def _compute_posterior_derived(
             derived[v] = samples2d[:, idx]
 
     if need_full_sed:
+        uvj = uniq_uvj[inv]
         if "UV_colour" in vars:
             derived["UV_colour"] = uvj[:, 0] - uvj[:, 1]
         if "VJ_colour" in vars:
             derived["VJ_colour"] = uvj[:, 1] - uvj[:, 2]
+
     if full_catalogue and photometry is not None:
-        derived["chisq_phot"] = chisq_phot
+        derived["chisq_phot"] = (
+            precomputed_chisq if precomputed_chisq is not None else uniq_chisq[inv]
+        )
 
     return derived
 
 
 def init_worker(
     shared_param_samples_name: str,
-    shared_param_samples_shape: tuple[int],
+    shared_param_samples_shape: tuple[int, ...],
     shared_model_atlas_name: str,
-    shared_model_atlas_shape: tuple[int],
+    shared_model_atlas_shape: tuple[int, ...],
+    shared_model_atlas_dtype: str = "float64",
+    shared_derived_atlas_name: str | None = None,
+    shared_derived_atlas_shape: tuple[int, ...] | None = None,
     fit_instructions: dict | None = None,
     model_kwargs: dict | None = None,
+    worker_cfg: dict | None = None,
 ):
     """
-    Initialize global objects within an isolated worker process.
+    Initialise global objects within an isolated worker process.
 
-    This function attaches the running process to existing system shared
-    memory blocks and creates local instances of the
-    `~bagpipes.fitting.prior` and
-    `~bagpipes_extended.sed.specgen.BagpipesSpecGenerator` objects.
+    Attaches the worker to existing shared memory blocks and caches static
+    catalogue-level configuration so per-object IPC only transmits lightweight
+    object identifiers and redshifts.
 
     Parameters
     ----------
     shared_param_samples_name : str
-        The unique system name for the shared memory block of parameters.
+        The name of the shared memory block holding the sampled parameter
+        grid.
     shared_param_samples_shape : tuple of int
-        The shape of the parameters array.
+        The shape of the shared parameter samples array,
+        ``(ndim, n_samples)``.
     shared_model_atlas_name : str
-        The unique system name for the shared memory block of the model
+        The name of the shared memory block holding the model photometry
         atlas.
     shared_model_atlas_shape : tuple of int
-        The shape of the model atlas.
-    fit_instructions : dict
+        The shape of the shared model photometry atlas array,
+        ``(n_samples, n_bands)``.
+    shared_model_atlas_dtype : str, optional
+        The NumPy dtype string of the shared model photometry atlas.
+        By default ``"float64"``.
+    shared_derived_atlas_name : str, optional
+        The name of the shared memory block holding precomputed derived
+        SFH quantities. By default ``None``.
+    shared_derived_atlas_shape : tuple of int, optional
+        The shape of the shared derived SFH atlas array,
+        ``(n_samples, n_derived)``. Required if
+        ``shared_derived_atlas_name`` is provided. By default ``None``.
+    fit_instructions : dict, optional
         A dictionary containing the details of the model, as well as any
-        constraints and priors on the parameters.
+        constraints and priors on the parameters. Stored in the worker
+        configuration if not already present in ``worker_cfg``. By default
+        ``None``.
     model_kwargs : dict, optional
-        Any additional keyword arguments to pass to
-        `~bagpipes_extended.sed.specgen.ExtendedModelGalaxy`.
+        Keyword arguments passed to `BagpipesSpecGenerator` when fallback
+        SED evaluation is required. Stored in the worker configuration if
+        not already present in ``worker_cfg``. By default ``None``.
+    worker_cfg : dict, optional
+        Static catalogue-level configuration cached in the worker process
+        for use by `_fit_object_task`. By default ``None``.
     """
+    global _threadpool_limiter
+    try:
+        from threadpoolctl import threadpool_limits
+
+        _threadpool_limiter = threadpool_limits(limits=1)
+    except ImportError:
+        _threadpool_limiter = None
 
     global shm_param_samples, shared_param_samples
     shm_param_samples = shared_memory.SharedMemory(
         name=shared_param_samples_name, create=False
     )
+    atexit.register(shm_param_samples.close)
     shared_param_samples = np.ndarray(
         shared_param_samples_shape, dtype=float, buffer=shm_param_samples.buf
     )
@@ -184,86 +394,153 @@ def init_worker(
     shm_model_atlas = shared_memory.SharedMemory(
         name=shared_model_atlas_name, create=False
     )
+    atexit.register(shm_model_atlas.close)
     shared_model_atlas = np.ndarray(
-        shared_model_atlas_shape, dtype=float, buffer=shm_model_atlas.buf
+        shared_model_atlas_shape,
+        dtype=np.dtype(shared_model_atlas_dtype),
+        buffer=shm_model_atlas.buf,
     )
 
-    global worker_spec_gen
-    if fit_instructions is not None and model_kwargs is not None:
-        worker_spec_gen = BagpipesSpecGenerator(
-            fit_instructions=fit_instructions, **model_kwargs
+    global shm_derived_atlas, shared_derived_atlas
+    if shared_derived_atlas_name is not None and shared_derived_atlas_shape is not None:
+        shm_derived_atlas = shared_memory.SharedMemory(
+            name=shared_derived_atlas_name, create=False
+        )
+        atexit.register(shm_derived_atlas.close)
+        shared_derived_atlas = np.ndarray(
+            shared_derived_atlas_shape, dtype=float, buffer=shm_derived_atlas.buf
         )
     else:
-        worker_spec_gen = None
+        shm_derived_atlas = None
+        shared_derived_atlas = None
+
+    global _worker_cfg, worker_spec_gen
+    _worker_cfg = dict(worker_cfg) if worker_cfg is not None else {}
+    _worker_cfg.setdefault("fit_instructions", fit_instructions)
+    _worker_cfg.setdefault("model_kwargs", model_kwargs)
+
+    # Lazily instantiate BagpipesSpecGenerator only if/when fallback evaluation is needed
+    worker_spec_gen = None
 
 
 def fit_single(
-    galaxy: bagpipes.galaxy,
+    galaxy: bagpipes.galaxy | _FastPhotGalaxy,
     z_range: ArrayLike | None = None,
     n_posterior: int = 500,
     rng_seed: int | None = None,
-    params: list | None = None,
-) -> dict:
+    params: list[str] | None = None,
+    z_param_idx: int | None = None,
+    massformed_idxs: tuple[int, ...] | None = None,
+    model_atlas: NDArray[np.floating] | None = None,
+    param_samples: NDArray[np.floating] | None = None,
+    derived_atlas: NDArray[np.floating] | None = None,
+    return_derived: bool = False,
+) -> dict | tuple[dict, dict[str, NDArray[np.float64]] | None]:
     """
-    Fit a single `bagpipes.galaxy` object.
+    Fit a single `bagpipes.galaxy` (or `_FastPhotGalaxy`) object.
 
     Parameters
     ----------
-    galaxy : `bagpipes.galaxy`
+    galaxy : `bagpipes.galaxy` or `_FastPhotGalaxy`
         A galaxy object containing the photometric data to be fitted.
-        Note that fitting spectroscopic data is currently not
-        supported.
-    z_range : ArrayLike | None
+        Note that fitting spectroscopic data is currently not supported.
+    z_range : array_like of float, shape (2,), optional
         The redshift range of the galaxy to be fitted. By default
         ``None``, meaning the entire atlas will be used.
     n_posterior : int, optional
         How many equally weighted samples should be generated from the
-        posterior once fitting is complete. Default is 500.
+        posterior once fitting is complete. By default 500.
     rng_seed : int, optional
-        The seed for the RNG generator.
-    params : list, optional
-        A list of the parameter names used in the fit.
+        The seed for the RNG generator. By default ``None``.
+    params : list of str, optional
+        A list of the parameter names used in the fit. By default ``None``.
+    z_param_idx : int, optional
+        Precomputed index of ``"redshift"`` in ``params`` (or ``None`` if
+        redshift is fixed). By default ``None``.
+    massformed_idxs : tuple of int, optional
+        Precomputed indices of ``"massformed"`` parameters in ``params``.
+        By default ``None``.
+    model_atlas : ndarray of float, shape (n_samples, n_bands), optional
+        Model photometry grid. If ``None`` (default), the worker global
+        ``shared_model_atlas`` is used.
+    param_samples : ndarray of float, shape (ndim, n_samples), optional
+        Parameter grid. If ``None`` (default), the worker global
+        ``shared_param_samples`` is used.
+    derived_atlas : ndarray of float, shape (n_samples, 8), optional
+        Precomputed SFH derived quantities. If ``None`` (default), the
+        worker global ``shared_derived_atlas`` is used.
+    return_derived : bool, optional
+        If ``True``, return ``(results, derived_samples)`` where
+        ``derived_samples`` is a dict of scaled SFH derived quantities (or
+        ``None`` if ``derived_atlas`` is unavailable). By default ``False``.
 
     Returns
     -------
-    dict
-        A dictionary containing the results of the fit.
+    results : dict
+        The results dictionary containing posterior samples and summary
+        statistics.
+    derived_samples : dict of {str: ndarray of float, shape (n_posterior,)} or None
+        Precomputed scaled SFH derived posterior samples, or ``None`` if
+        ``derived_atlas`` is unavailable. Only returned when
+        ``return_derived=True``.
+
+    Raises
+    ------
+    ValueError
+        If ``galaxy`` does not contain photometric data, if ``z_range`` is
+        not covered by the model atlas, or if no atlas samples fall within
+        ``z_range``.
     """
     rng = np.random.default_rng(seed=rng_seed)
 
+    if model_atlas is None:
+        model_atlas = shared_model_atlas
+    if param_samples is None:
+        param_samples = shared_param_samples
+    if derived_atlas is None:
+        derived_atlas = shared_derived_atlas
+
+    if z_param_idx is None and params is not None and "redshift" in params:
+        z_param_idx = params.index("redshift")
+    if massformed_idxs is None and params is not None:
+        massformed_idxs = tuple(
+            i for i, name in enumerate(params) if "massformed" in name
+        )
+
     if galaxy.photometry_exists:
-        log_error_factors = np.log(2 * np.pi * galaxy.photometry[:, 2] ** 2)
-        K_phot = -0.5 * np.sum(log_error_factors)
-        inv_sigma_sq_phot = 1.0 / galaxy.photometry[:, 2] ** 2
-
-    if z_range is None:
-        scaling, chisq_arr = calc_scaling_and_chisq(
-            shared_model_atlas,
-            np.ascontiguousarray(galaxy.photometry[:, 1]),
-            inv_sigma_sq_phot,
-        )
-        param2d = shared_param_samples
+        sigma_sq_phot = galaxy.photometry[:, 2] ** 2
+        K_phot = -0.5 * np.sum(np.log(2.0 * np.pi * sigma_sq_phot))
+        inv_sigma_sq_phot = 1.0 / sigma_sq_phot
     else:
-        z_idxs = np.searchsorted(
-            shared_param_samples[np.asarray(params) == "redshift"].ravel(), z_range
-        )
-        if z_idxs[0] == shared_param_samples.shape[1] or z_idxs[1] == 0:
+        raise ValueError("Photometric data is required for AtlasFitter.")
+
+    if z_range is None or z_param_idx is None:
+        atlas_slice = model_atlas
+        param2d = param_samples
+        derived_slice = derived_atlas
+    else:
+        z_col = param_samples[z_param_idx]
+        z_lo = int(np.searchsorted(z_col, z_range[0], side="left"))
+        z_hi = int(np.searchsorted(z_col, z_range[1], side="right"))
+        if z_lo == z_col.size or z_hi == 0:
             raise ValueError("Redshift range not covered by model atlas.")
+        if z_lo >= z_hi:
+            raise ValueError(f"No atlas samples fall within redshift range {z_range}.")
 
-        scaling, chisq_arr = calc_scaling_and_chisq(
-            shared_model_atlas[z_idxs[0] : z_idxs[1]],
-            np.ascontiguousarray(galaxy.photometry[:, 1]),
-            inv_sigma_sq_phot,
-        )
+        atlas_slice = model_atlas[z_lo:z_hi]
+        param2d = param_samples[:, z_lo:z_hi]
+        derived_slice = derived_atlas[z_lo:z_hi] if derived_atlas is not None else None
 
-        param2d = shared_param_samples[:, z_idxs[0] : z_idxs[1]]
+    obs_flux = np.ascontiguousarray(galaxy.photometry[:, 1], dtype=atlas_slice.dtype)
+    obs_inv_var = np.ascontiguousarray(inv_sigma_sq_phot, dtype=atlas_slice.dtype)
+    scaling, chisq_arr = calc_scaling_and_chisq(atlas_slice, obs_flux, obs_inv_var)
 
     map_idx = int(np.argmin(chisq_arr))
     chisq_min = chisq_arr[map_idx]
     lnz = K_phot - 0.5 * chisq_min
 
     shift_chisq = chisq_arr - chisq_min
-    # Anything above chi2>700 underflows to 0 even on float64
+    # Anything above delta chi2 > 700 underflows to 0 even in float64
     valid_idx = np.flatnonzero(np.isfinite(shift_chisq) & (shift_chisq < 700.0))
 
     n_params = param2d.shape[0]
@@ -273,31 +550,49 @@ def fit_single(
     else:
         weight_sum = 0.0
 
+    derived_samples: dict[str, NDArray[np.float64]] | None = None
+
     if weight_sum > 0.0:
         p = unnorm_weights / weight_sum
         chosen_idx = rng.choice(valid_idx, size=n_posterior, p=p)
 
-        # Slice ONLY the n_posterior models instead of all in atlas
-        samples_params = param2d[
-            :, chosen_idx
-        ].T.copy()  # shape: (n_posterior, n_params)
-        log_scaling = np.log10(scaling[chosen_idx])
-        for i, name in enumerate(params):
-            if "massformed" in name:
-                # Log of the scaling factor since massformed is already log10
-                samples_params[:, i] += log_scaling
+        # Slice ONLY the n_posterior models instead of the entire atlas
+        samples_params = param2d[:, chosen_idx].T.copy()  # (n_posterior, n_params)
+        chosen_scaling = scaling[chosen_idx]
+        log_scaling = np.log10(chosen_scaling)
+
+        for i in massformed_idxs or ():
+            # Log of the scaling factor since massformed is already log10
+            samples_params[:, i] += log_scaling
 
         samples_lnlike = K_phot - 0.5 * chisq_arr[chosen_idx]
         samples_chisq = chisq_arr[chosen_idx]
+
+        if return_derived and derived_slice is not None:
+            # Uniform SFH scaling shifts stellar/formed mass by +log10(S) and
+            # scales SFR by *S; ssfr, nsfr, age, tform, tquench are invariant.
+            d_sub = derived_slice[chosen_idx].copy()
+            if massformed_idxs:
+                d_sub[:, _DERIVED_VAR_TO_IDX["stellar_mass"]] += log_scaling
+                d_sub[:, _DERIVED_VAR_TO_IDX["formed_mass"]] += log_scaling
+                d_sub[:, _DERIVED_VAR_TO_IDX["sfr"]] *= chosen_scaling
+            derived_samples = {
+                name: d_sub[:, j] for j, name in enumerate(_SFH_DERIVED_VARS)
+            }
     else:
         samples_params = np.zeros((n_posterior, n_params), dtype=float)
         samples_lnlike = np.zeros(n_posterior, dtype=float)
         samples_chisq = np.full(n_posterior, np.nan, dtype=float)
+        if return_derived and derived_slice is not None:
+            derived_samples = {
+                name: np.full(n_posterior, np.nan, dtype=float)
+                for name in _SFH_DERIVED_VARS
+            }
 
     results = {
         "samples2d": samples_params,
         "lnlike": samples_lnlike,
-        "chisq_phot": samples_chisq,  # Re-usable by fit_object without recomputing SEDs
+        "chisq_phot": samples_chisq,
         "lnz": lnz,
         "lnz_err": np.nan,
         "median": np.append(
@@ -306,6 +601,8 @@ def fit_single(
         "conf_int": np.percentile(samples_params, (16, 84), axis=0),
     }
 
+    if return_derived:
+        return results, derived_samples
     return results
 
 
@@ -329,6 +626,15 @@ def fit_object(
     rng_seed: int | None = None,
     params: list[str] | None = None,
     vary_filt_list: bool = False,
+    *,
+    fit_instructions_str: str | None = None,
+    eff_wavs: NDArray[np.floating] | None = None,
+    z_param_idx: int | None = None,
+    massformed_idxs: tuple[int, ...] | None = None,
+    model_atlas: NDArray[np.floating] | None = None,
+    param_samples: NDArray[np.floating] | None = None,
+    derived_atlas: NDArray[np.floating] | None = None,
+    spec_gen: BagpipesSpecGenerator | None = None,
 ) -> dict:
     """
     Fit a single object from the catalogue.
@@ -340,26 +646,28 @@ def fit_object(
     ----------
     ID : str
         The unique identifier for the galaxy in the catalogue.
-    filt_list : list, optional
+    filt_list : array_like of str, optional
         A list of paths to filter curve files, which should contain a
-        column of wavelengths in angstroms followed by a column of
+        column of wavelengths in Angstroms followed by a column of
         transmitted fraction values. Only needed for photometric data.
+        By default ``None``.
     z : float, optional
         The central redshift of the object. If ``None`` (default), the
         entire model atlas will be used for the fit.
-    load_data : function
-        A function which takes ID as an argument and returns the model
+    load_data : callable, optional
+        A function which takes ``ID`` as an argument and returns the model
         spectrum and photometry. Spectrum should come first and be an
         array with a column of wavelengths in Angstroms, a column of
         fluxes in erg/s/cm^2/A and a column of flux errors in the same
         units. Photometry should come second and be an array with a
         column of fluxes in microjanskys and a column of flux errors
-        in the same units.
-    posterior_parent_path : Path
-        The output directory for the posterior ``*.h5`` files.
-    out_path : os.PathLike
+        in the same units. By default ``None``.
+    posterior_parent_path : Path, optional
+        The output directory for the posterior ``*.h5`` files. By default
+        ``None``.
+    out_path : PathLike, optional
         The location to which all output files will be saved. This will be
-        created if it does not already exist.
+        created if it does not already exist. By default ``None``.
     spectrum_exists : bool, optional
         If the objects do not have spectroscopic data, set this to
         ``False``. In this case, ``load_data()`` should only return
@@ -368,48 +676,76 @@ def fit_object(
         If the objects do not have photometric data, set this to
         ``False``. In this case, ``load_data()`` should only return a
         spectrum. By default ``True``.
-    load_indices : function | str | None, optional
+    load_indices : callable or str, optional
         Load spectral index information for the galaxy. This can
         either be a function which takes the galaxy ``ID`` and returns
         index values in the same order as they are defined in
         ``index_list``, or the str ``"from_spectrum"``, in which case
         the code will measure the indices from the observed spectrum
         for the galaxy. By default ``None``.
-    index_list : list | None, optional
-        A dict containining definitions for spectral indices,
-        by default `None``.
+    index_list : list of dict, optional
+        A list of dicts containing definitions for spectral indices.
+        By default ``None``.
     redshift_range : float, optional
         If this is set, the redshift for each object will be assigned
-        a uniform prior centred on the value in ``redshifts``, within
-        the range
+        a uniform prior centred on ``z``, within the range
         :math:`{\\pm 0.5\\times z_{\\rm{range}}}`. By default, this is
         set to 0.01.
-    fit_instructions : dict
+    fit_instructions : dict, optional
         A dictionary containing the details of the model, as well as any
-        constraints and priors on the parameters.
+        constraints and priors on the parameters. By default ``None``.
     run : str, optional
         The subfolder into which outputs will be saved, useful e.g.
         for fitting more than one model configuration to the same
         data. Note that the posterior outputs are already saved into a
         subfolder following the `bagpipes` convention of
-        ``{out_path} / pipes``.
+        ``{out_path} / pipes``. By default ``"."``.
     n_posterior : int, optional
         How many equally weighted samples should be generated from the
-        posterior once fitting is complete. Default is 500.
+        posterior once fitting is complete. By default 500.
     full_catalogue : bool, optional
         This adds minimum :math:`{\\chi^2}` values and rest-frame UVJ
         magnitudes to the output catalogue. However, as this requires
         the model spectrum to be calculated, it can significantly
-        increase the time taken. By default, ``False``.
-    vars : list of strings, optional
+        increase the time taken. By default ``False``.
+    vars : list of str, optional
         A list of variables to be included in the output catalogue.
+        By default ``None``.
     rng_seed : int, optional
-        The seed for the RNG generator.
-    params : list, optional
-        A list of the parameter names used in the fit.
+        The seed for the RNG generator. By default ``None``.
+    params : list of str, optional
+        A list of the parameter names used in the fit. By default ``None``.
     vary_filt_list : bool, optional
         If ``True``, each object has a different filter list. By default
         ``False``.
+    fit_instructions_str : str, optional
+        Pre-formatted string representation of ``fit_instructions`` to
+        write to the output HDF5 posterior file. If ``None`` (default),
+        ``fit_instructions`` is stringified per object.
+    eff_wavs : ndarray of float, shape (n_bands,), optional
+        Precomputed effective wavelengths of the photometric filters in
+        Angstroms. By default ``None``.
+    z_param_idx : int, optional
+        Precomputed index of ``"redshift"`` in ``params`` (or ``None`` if
+        redshift is fixed). By default ``None``.
+    massformed_idxs : tuple of int, optional
+        Precomputed indices of ``"massformed"`` parameters in ``params``.
+        By default ``None``.
+    model_atlas : ndarray of float, shape (n_samples, n_bands), optional
+        Model photometry grid passed to `fit_single`. If ``None``
+        (default), the worker global ``shared_model_atlas`` is used.
+    param_samples : ndarray of float, shape (ndim, n_samples), optional
+        Parameter grid of shape ``(ndim, n_samples)`` passed to
+        `fit_single`. If ``None`` (default), the worker global
+        ``shared_param_samples`` is used.
+    derived_atlas : ndarray of float, shape (n_samples, 8), optional
+        Optional precomputed SFH derived array of shape ``(n_samples, 8)``
+        passed to `fit_single`. If ``None`` (default), the worker global
+        ``shared_derived_atlas`` is used.
+    spec_gen : `BagpipesSpecGenerator`, optional
+        Pre-initialised spectrum generator used when fallback SFH or full
+        SED evaluation is needed. If ``None`` (default), the worker global
+        ``worker_spec_gen`` is used or lazily created.
 
     Returns
     -------
@@ -427,22 +763,35 @@ def fit_object(
     )
 
     posterior_path = posterior_parent_path / f"{ID}.h5"
+    precomputed_derived: dict[str, NDArray[np.float64]] | None = None
 
     if not posterior_path.is_file():
         z_range = (
-            [z - redshift_range / 2, z + redshift_range / 2] if z is not None else None
+            [z - redshift_range / 2.0, z + redshift_range / 2.0]
+            if z is not None
+            else None
         )
-        results = fit_single(
+        results, precomputed_derived = fit_single(
             galaxy,
             z_range,
             n_posterior=n_posterior,
             params=params,
-            rng_seed=rng_seed + int(ID) if rng_seed is not None else None,
+            rng_seed=_derive_object_seed(rng_seed, ID),
+            z_param_idx=z_param_idx,
+            massformed_idxs=massformed_idxs,
+            model_atlas=model_atlas,
+            param_samples=param_samples,
+            derived_atlas=derived_atlas,
+            return_derived=True,
         )
-        with h5py.File(posterior_path, "w") as file:
+
+        if fit_instructions_str is None:
             np.set_printoptions(threshold=10**7)
-            file.attrs["fit_instructions"] = str(fit_instructions)
+            fit_instructions_str = str(fit_instructions)
             np.set_printoptions(threshold=10**4)
+
+        with h5py.File(posterior_path, "w") as file:
+            file.attrs["fit_instructions"] = fit_instructions_str
             for k, val in results.items():
                 file.create_dataset(k, data=val)
     else:
@@ -452,24 +801,46 @@ def fit_object(
                 "lnz": file["lnz"][()],
                 "lnz_err": file["lnz_err"][()],
             }
+            if "chisq_phot" in file:
+                results["chisq_phot"] = file["chisq_phot"][()]
 
-    # Reuse worker-cached spec generator (or lazily construct if vary_filt_list=True)
-    spec_gen = worker_spec_gen
-    if spec_gen is None or vary_filt_list:
-        spec_gen = BagpipesSpecGenerator(
-            fit_instructions=fit_instructions,
-            filt_list=filt_list,
-            phot_units="ergscma",
+    need_full_sed = full_catalogue or any(v in ("UV_colour", "VJ_colour") for v in vars)
+
+    if precomputed_derived is not None and not need_full_sed:
+        # Fast path: populate all variables directly from precomputed atlas derived arrays
+        samples = dict(precomputed_derived)
+        for idx, p_name in enumerate(params):
+            if p_name in vars:
+                samples[p_name] = results["samples2d"][:, idx]
+        if full_catalogue and photometry_exists and "chisq_phot" in results:
+            samples["chisq_phot"] = results["chisq_phot"]
+    else:
+        # Fallback: evaluate SFH / full SED on deduplicated posterior samples
+        active_spec_gen = spec_gen if spec_gen is not None else worker_spec_gen
+        if active_spec_gen is None or vary_filt_list:
+            model_kwargs = _worker_cfg.get("model_kwargs")
+            if model_kwargs is not None and not vary_filt_list:
+                active_spec_gen = BagpipesSpecGenerator(
+                    fit_instructions=fit_instructions, **model_kwargs
+                )
+            else:
+                active_spec_gen = BagpipesSpecGenerator(
+                    fit_instructions=fit_instructions,
+                    filt_list=filt_list,
+                    phot_units="ergscma",
+                )
+            if spec_gen is None and not vary_filt_list:
+                worker_spec_gen = active_spec_gen
+
+        samples = _compute_posterior_derived(
+            spec_gen=active_spec_gen,
+            samples2d=results["samples2d"],
+            params=params,
+            vars=vars,
+            photometry=galaxy.photometry if photometry_exists else None,
+            full_catalogue=full_catalogue,
+            precomputed_chisq=results.get("chisq_phot"),
         )
-
-    samples = _compute_posterior_derived(
-        spec_gen=spec_gen,
-        samples2d=results["samples2d"],
-        params=params,
-        vars=vars,
-        photometry=galaxy.photometry if photometry_exists else None,
-        full_catalogue=full_catalogue,
-    )
 
     row_data = {"#ID": ID}
     for v in vars:
@@ -489,6 +860,54 @@ def fit_object(
     return row_data
 
 
+def _fit_object_task(task: tuple) -> dict:
+    """
+    Unpack per-object task arguments and fit a single object.
+
+    Acts as the worker pool entry point, reading static catalogue-level
+    arguments from the worker global ``_worker_cfg`` and delegating to
+    `fit_object`.
+
+    Parameters
+    ----------
+    task : tuple
+        A 3-tuple of ``(ID, filt_list, z)`` containing the galaxy
+        identifier, optional per-object filter list, and central redshift.
+
+    Returns
+    -------
+    dict
+        The row data for the results table.
+    """
+    ID, filt_list, z = task
+    cfg = _worker_cfg
+    return fit_object(
+        ID=ID,
+        filt_list=filt_list if cfg["vary_filt_list"] else cfg["cat_filt_list"],
+        z=z,
+        load_data=cfg["load_data"],
+        posterior_parent_path=cfg["posterior_parent_path"],
+        out_path=cfg["out_path"],
+        spectrum_exists=cfg["spectrum_exists"],
+        photometry_exists=cfg["photometry_exists"],
+        load_indices=cfg["load_indices"],
+        index_list=cfg["index_list"],
+        redshift_range=cfg["redshift_range"],
+        fit_instructions=cfg["fit_instructions"],
+        run=cfg["run"],
+        n_posterior=cfg["n_posterior"],
+        full_catalogue=cfg["full_catalogue"],
+        vars=cfg["vars"],
+        rng_seed=cfg["rng_seed"],
+        params=cfg["params"],
+        vary_filt_list=cfg["vary_filt_list"],
+        fit_instructions_str=cfg["fit_instructions_str"],
+        eff_wavs=cfg["eff_wavs"],
+        z_param_idx=cfg["z_param_idx"],
+        massformed_idxs=cfg["massformed_idxs"],
+    )
+
+
 class AtlasFitter:
     """
     A class to fit models to observational data.
@@ -499,23 +918,28 @@ class AtlasFitter:
 
     Parameters
     ----------
-
     fit_instructions : dict
         A dictionary containing instructions on the kind of model which
         should be fitted to the data. This should match the previously
         generated model grid.
-    atlas_path : os.PathLike
+    atlas_path : PathLike
         The location of the previously generated model grid.
-    out_path : os.PathLike
+    out_path : PathLike
         The location to which all output files will be saved. This will be
         created if it does not already exist.
-    seed : int | None, optional
+    seed : int, optional
         The seed for the random sampling, by default 2744. If ``None``,
-        then a new seed will be generated each time this method is
-        called.
+        then a new seed will be generated each time this class is
+        initialised.
     overwrite : bool, optional
         If ``True``, then any existing posterior distributions and output
         catalogues will be overwritten. By default ``False``.
+    atlas_dtype : dtype_like, optional
+        Target floating-point dtype for the in-memory ``model_atlas`` passed
+        to ``calc_scaling_and_chisq``. By default ``np.float64`` so that
+        ``float32`` atlases on disk are safely upcast before squaring
+        ``ergscma`` fluxes (~1e-20). Pass ``None`` to keep the on-disk dtype
+        unchanged.
     """
 
     def __init__(
@@ -525,14 +949,22 @@ class AtlasFitter:
         out_path: PathLike,
         seed: int | None = 2744,
         overwrite: bool = False,
+        atlas_dtype: DTypeLike | None = np.float64,
     ):
-
-        self.smm = SharedMemoryManager()
-        self.smm.start()
+        self.smm: SharedMemoryManager | None = None
+        self._process_pool: multiprocessing.pool.Pool | None = None
+        self.shm_model_atlas = None
+        self.shm_param_samples = None
+        self.shm_derived_atlas = None
+        self.shared_model_atlas: NDArray[np.floating] | None = None
+        self.shared_param_samples: NDArray[np.float64] | None = None
+        self.shared_derived_atlas: NDArray[np.float64] | None = None
+        self._local_spec_gen: BagpipesSpecGenerator | None = None
 
         self.run = "."
         self.fit_instructions = deepcopy(fit_instructions)
         self.n_posterior = 500
+        self._atlas_dtype = atlas_dtype
 
         self.seed = seed
         self.rng = np.random.default_rng(seed=seed)
@@ -550,36 +982,37 @@ class AtlasFitter:
 
     def __enter__(self) -> Self:
         """
-        Enter the runtime context manager framework.
+        Enter the runtime context for the `AtlasFitter` instance.
 
         Returns
         -------
         Self
-            The current class instance.
+            The current `AtlasFitter` instance.
         """
         return self
 
-    def __del__(self) -> None:
-        """
-        Ensure that the Pool is terminated correctly.
-        """
-
-        if hasattr(self, "_process_pool"):
+    def _close_process_pool(self) -> None:
+        """Close and join any active worker pool."""
+        if getattr(self, "_process_pool", None) is not None:
             try:
                 self._process_pool.close()
                 self._process_pool.join()
             except Exception:
                 pass
             finally:
-                del self._process_pool
+                self._process_pool = None
 
-        if hasattr(self, "smm"):
+    def __del__(self) -> None:
+        """Ensure that the Pool and SharedMemoryManager are terminated correctly."""
+        self._close_process_pool()
+
+        if getattr(self, "smm", None) is not None:
             try:
                 self.smm.shutdown()
             except Exception:
                 pass
             finally:
-                del self.smm
+                self.smm = None
 
     def __exit__(
         self,
@@ -588,39 +1021,98 @@ class AtlasFitter:
         traceback: TracebackType | None,
     ) -> None:
         """
-        Exit the runtime context manager framework.
+        Exit the runtime context and release background resources.
 
-        Cleans up and teardowns background resources safely.
+        Closes any active worker pool and shuts down the shared memory
+        manager.
 
         Parameters
         ----------
-        exc_type : type of BaseException or None
-            The raised exception class type details if an error occurs.
-        exc_value : BaseException or None
-            The distinct instance contents for exceptions raised.
-        traceback : TracebackType or None
-            The low level execution call-stack tracking information maps.
+        exc_type : type[BaseException] | None
+            The exception class if an exception was raised within the
+            context block, otherwise ``None``.
+        exc_value : BaseException | None
+            The exception instance if an exception was raised within the
+            context block, otherwise ``None``.
+        traceback : TracebackType | None
+            The traceback object if an exception was raised within the
+            context block, otherwise ``None``.
         """
         self.__del__()
 
     def close(self) -> None:
-        """
-        A method to explicitly destroy the object.
-        """
+        """Release any active worker pool and shared memory resources."""
         self.__del__()
 
-    def initialise_process_pool(self, cpu_count: int) -> None:
-        """
-        Initialise a pool of processes.
+    def _ensure_shared_memory(self) -> None:
+        """Move loaded atlas arrays into shared memory lazily for multi-process runs."""
+        if self.shm_model_atlas is not None:
+            return
 
-        This is stored as a class attribute, to reduce the overhead of
-        creating this each time it is needed.
+        if self.smm is None:
+            self.smm = SharedMemoryManager()
+            self.smm.start()
+
+        model_atlas = self.shared_model_atlas
+        self.shm_model_atlas = self.smm.SharedMemory(size=model_atlas.nbytes)
+        shm_atlas_view = np.ndarray(
+            model_atlas.shape,
+            dtype=model_atlas.dtype,
+            buffer=self.shm_model_atlas.buf,
+        )
+        shm_atlas_view[:] = model_atlas
+        self.shared_model_atlas = shm_atlas_view
+
+        param_samples = self.shared_param_samples
+        self.shm_param_samples = self.smm.SharedMemory(size=param_samples.nbytes)
+        shm_params_view = np.ndarray(
+            param_samples.shape,
+            dtype=param_samples.dtype,
+            buffer=self.shm_param_samples.buf,
+        )
+        shm_params_view[:] = param_samples
+        self.shared_param_samples = shm_params_view
+
+        if self.shared_derived_atlas is not None:
+            derived_atlas = self.shared_derived_atlas
+            self.shm_derived_atlas = self.smm.SharedMemory(size=derived_atlas.nbytes)
+            shm_derived_view = np.ndarray(
+                derived_atlas.shape,
+                dtype=derived_atlas.dtype,
+                buffer=self.shm_derived_atlas.buf,
+            )
+            shm_derived_view[:] = derived_atlas
+            self.shared_derived_atlas = shm_derived_view
+
+    def initialise_process_pool(
+        self,
+        cpu_count: int,
+        worker_cfg: dict | None = None,
+    ) -> None:
+        """
+        Initialise a pool of worker processes attached to shared atlas memory.
+
+        Any existing pool on this instance is closed before creating a new one.
 
         Parameters
         ----------
         cpu_count : int
             The number of processes to create.
+        worker_cfg : dict, optional
+            Static catalogue-level configuration cached in each worker
+            process. By default ``None``.
         """
+        self._close_process_pool()
+        self._ensure_shared_memory()
+
+        derived_name = (
+            self.shm_derived_atlas.name if self.shm_derived_atlas is not None else None
+        )
+        derived_shape = (
+            self.shared_derived_atlas.shape
+            if self.shared_derived_atlas is not None
+            else None
+        )
 
         self._process_pool = multiprocessing.Pool(
             processes=cpu_count,
@@ -630,13 +1122,17 @@ class AtlasFitter:
                 self.shared_param_samples.shape,
                 self.shm_model_atlas.name,
                 self.shared_model_atlas.shape,
+                self.shared_model_atlas.dtype.str,
+                derived_name,
+                derived_shape,
                 self.fit_instructions,
                 self.model_kwargs,
+                worker_cfg,
             ),
         )
 
     @property
-    def process_pool(self) -> multiprocessing.pool.Pool:
+    def process_pool(self) -> multiprocessing.pool.Pool | None:
         """The pool of workers for all multiprocessing (`~multiprocessing.Pool`, read-only)."""
         return self._process_pool
 
@@ -663,15 +1159,14 @@ class AtlasFitter:
         self.mirror_pars = {}  # Params which mirror a fitted param
 
         # Flatten the input fit_instructions dictionary.
-        for key in list(self.fit_instructions):
-            if not isinstance(self.fit_instructions[key], dict):
+        for key, val in self.fit_instructions.items():
+            if not isinstance(val, dict):
                 all_keys.append(key)
-                all_vals.append(self.fit_instructions[key])
-
+                all_vals.append(val)
             else:
-                for sub_key in list(self.fit_instructions[key]):
-                    all_keys.append(key + ":" + sub_key)
-                    all_vals.append(self.fit_instructions[key][sub_key])
+                for sub_key, sub_val in val.items():
+                    all_keys.append(f"{key}:{sub_key}")
+                    all_vals.append(sub_val)
 
         # Sort the resulting lists alphabetically by parameter name.
         indices = np.argsort(all_keys)
@@ -681,14 +1176,14 @@ class AtlasFitter:
         # Find parameters to be fitted and extract their priors.
         for i in range(len(all_vals)):
             # R_curve cannot be fitted and is either unset or must be a 2D numpy array
-            if not all_keys[i] == "R_curve":
+            if all_keys[i] != "R_curve":
                 if isinstance(all_vals[i], tuple):
                     self.params.append(all_keys[i])
-                    self.limits.append(all_vals[i])  # Limits on prior.
+                    self.limits.append(all_vals[i])
 
                     # Prior probability densities between these limits.
                     prior_key = all_keys[i] + "_prior"
-                    if prior_key in list(all_keys):
+                    if prior_key in all_keys:
                         self.pdfs.append(all_vals[all_keys.index(prior_key)])
 
                     else:
@@ -696,10 +1191,11 @@ class AtlasFitter:
 
                     # Any hyper-parameters of these prior distributions.
                     self.hyper_params.append({})
-                    for i in range(len(all_keys)):
-                        if all_keys[i].startswith(prior_key + "_"):
-                            hyp_key = all_keys[i][len(prior_key) + 1 :]
-                            self.hyper_params[-1][hyp_key] = all_vals[i]
+                    prefix = prior_key + "_"
+                    for j in range(len(all_keys)):
+                        if all_keys[j].startswith(prefix):
+                            hyp_key = all_keys[j][len(prefix) :]
+                            self.hyper_params[-1][hyp_key] = all_vals[j]
 
                 # Find any parameters which mirror the value of a fit param.
                 if all_vals[i] in all_keys:
@@ -708,14 +1204,20 @@ class AtlasFitter:
                 if all_vals[i] == "dirichlet":
                     n = all_vals[all_keys.index(all_keys[i][:-6])]
                     comp = all_keys[i].split(":")[0]
-                    for j in range(1, n):
-                        self.params.append(comp + ":dirichletr" + str(j))
+                    for k in range(1, n):
+                        self.params.append(f"{comp}:dirichletr{k}")
                         self.pdfs.append("uniform")
                         self.limits.append((0.0, 1.0))
                         self.hyper_params.append({})
 
         # Find the dimensionality of the fit
         self.ndim = len(self.params)
+        self._z_param_idx: int | None = (
+            self.params.index("redshift") if "redshift" in self.params else None
+        )
+        self._massformed_idxs: tuple[int, ...] = tuple(
+            i for i, name in enumerate(self.params) if "massformed" in name
+        )
 
     def _load_atlas(self, atlas_path: PathLike) -> None:
         """
@@ -725,6 +1227,12 @@ class AtlasFitter:
         ----------
         atlas_path : PathLike
             The path to the model grid.
+
+        Raises
+        ------
+        ValueError
+            If the fit instructions stored in the atlas file do not match
+            ``self.fit_instructions``.
         """
         with h5py.File(atlas_path, "r") as file:
             fit_info_str = file.attrs["fit_instructions"]
@@ -732,12 +1240,11 @@ class AtlasFitter:
             if fit_info != self.fit_instructions:
                 err_text = ""
                 for k, v in fit_info.items():
-                    if type(v) is dict:
+                    if isinstance(v, dict):
                         for kk, vv in v.items():
                             if not vv == self.fit_instructions.get(k, {}).get(kk):
                                 err_text += f"KEY: {kk}\t ATLAS: {vv}\t "
                                 err_text += f"FIT_INSTR: {self.fit_instructions.get(k, {}).get(kk)}\n"
-
                     else:
                         if not v == self.fit_instructions.get(k):
                             err_text += f"KEY: {k}\t ATLAS: {v}\t "
@@ -745,66 +1252,91 @@ class AtlasFitter:
 
                 raise ValueError(f"Fit instructions do not match:\n{err_text}")
 
-            model_kwargs_str = file.attrs["model_kwargs"]
+            self.model_kwargs = parse_fit_instructions(file.attrs["model_kwargs"])
 
-            self.model_kwargs = parse_fit_instructions(model_kwargs_str)
+            prefiltered = bool(file.attrs.get("prefiltered", False))
+            presorted_z = bool(file.attrs.get("presorted_redshift", False))
+            has_flag_col = bool(file.attrs.get("has_unphysical_flag", True))
 
-            model_atlas = np.array(file["model_atlas"])
-            physical_idx = (model_atlas[:, -1] != 1.0) & (
-                np.isfinite(np.sum(model_atlas, axis=-1))
-            )
-            model_atlas = model_atlas[physical_idx][:, :-1]
+            raw_atlas = file["model_atlas"][:]
 
-            param_samples = np.empty((len(self.params), model_atlas.shape[0]))
+            if not prefiltered:
+                if has_flag_col:
+                    physical_idx = np.flatnonzero(
+                        (raw_atlas[:, -1] != 1.0)
+                        & np.all(np.isfinite(raw_atlas), axis=-1)
+                    )
+                    model_atlas = np.ascontiguousarray(raw_atlas[physical_idx, :-1])
+                else:
+                    physical_idx = np.flatnonzero(
+                        np.all(np.isfinite(raw_atlas), axis=-1)
+                    )
+                    model_atlas = np.ascontiguousarray(raw_atlas[physical_idx])
+            else:
+                physical_idx = None
+                model_atlas = (
+                    np.ascontiguousarray(raw_atlas[:, :-1])
+                    if has_flag_col
+                    else np.ascontiguousarray(raw_atlas)
+                )
+
+            del raw_atlas
+            n_valid = model_atlas.shape[0]
+
+            param_samples = np.empty((len(self.params), n_valid), dtype=float)
             for i, k in enumerate(self.params):
-                param_samples[i] = np.array(file[k][physical_idx])
+                # Read full contiguous 1D dataset into RAM before slicing (faster than HDF5 mask I/O)
+                col = file[k][:]
+                param_samples[i] = col if physical_idx is None else col[physical_idx]
 
-            if "redshift" in self.params:
-                z_idx = np.argsort(np.array(file["redshift"][physical_idx]))
-                model_atlas = model_atlas[z_idx]
-                param_samples = param_samples[:, z_idx]
+            derived_atlas: NDArray[np.float64] | None = None
+            if "derived" in file:
+                derived_grp = file["derived"]
+                if all(var in derived_grp for var in _SFH_DERIVED_VARS):
+                    derived_atlas = np.empty(
+                        (n_valid, len(_SFH_DERIVED_VARS)), dtype=float
+                    )
+                    for j, var in enumerate(_SFH_DERIVED_VARS):
+                        col = derived_grp[var][:]
+                        derived_atlas[:, j] = (
+                            col if physical_idx is None else col[physical_idx]
+                        )
 
-            self.shm_model_atlas = self.smm.SharedMemory(size=model_atlas.nbytes)
-            self.shared_model_atlas = np.ndarray(
-                model_atlas.shape,
-                dtype=model_atlas.dtype,
-                buffer=self.shm_model_atlas.buf,
-            )
-            self.shared_model_atlas[:] = model_atlas[:]
+        if not presorted_z and self._z_param_idx is not None:
+            # Reuse already-loaded redshift row instead of re-reading HDF5
+            z_order = np.argsort(param_samples[self._z_param_idx])
+            model_atlas = np.ascontiguousarray(model_atlas[z_order])
+            param_samples = np.ascontiguousarray(param_samples[:, z_order])
+            if derived_atlas is not None:
+                derived_atlas = np.ascontiguousarray(derived_atlas[z_order])
 
-            self.shm_param_samples = self.smm.SharedMemory(size=param_samples.nbytes)
-            self.shared_param_samples = np.ndarray(
-                param_samples.shape,
-                dtype=param_samples.dtype,
-                buffer=self.shm_param_samples.buf,
-            )
-            self.shared_param_samples[:] = param_samples[:]
+        if self._atlas_dtype is not None and model_atlas.dtype != np.dtype(
+            self._atlas_dtype
+        ):
+            model_atlas = np.ascontiguousarray(model_atlas, dtype=self._atlas_dtype)
 
-            self.n_samples = self.shared_model_atlas.shape[0]
+        self.shared_model_atlas = model_atlas
+        self.shared_param_samples = param_samples
+        self.shared_derived_atlas = derived_atlas
+        self.n_samples = model_atlas.shape[0]
 
     def _setup_vars(self):
-        """
-        Set up a list of variables to go in the output catalogue.
-        """
-
+        """Set up a list of variables to go in the output catalogue."""
         self.vars = self.params.copy()
-        self.vars += [
-            "stellar_mass",
-            "formed_mass",
-            "sfr",
-            "ssfr",
-            "nsfr",
-            "mass_weighted_age",
-            "tform",
-            "tquench",
-        ]
+        self.vars += list(_SFH_DERIVED_VARS)
 
         if self.full_catalogue:
             self.vars += ["UV_colour", "VJ_colour"]
 
     def _setup_colnames(self):
         """
-        Set up the initial blank output catalogue.
+        Set up the column names for the output catalogue.
+
+        Returns
+        -------
+        list[str]
+            The ordered list of column names for the output catalogue
+            table.
         """
 
         cols = ["#ID"]
@@ -829,11 +1361,11 @@ class AtlasFitter:
 
         Parameters
         ----------
-        min_uncertainties : dict | None, optional
+        min_uncertainties : dict, optional
             A dictionary containing the (partial) names of the parameters
             as keys, and the standard deviation of the additional
-            uncertainty. If ``None``, the posterior samples will not be
-            modified.
+            uncertainty. If ``None`` (default), the posterior samples will
+            not be modified.
         """
 
         if min_uncertainties is None:
@@ -871,15 +1403,15 @@ class AtlasFitter:
 
         Parameters
         ----------
-        IDs : list[str]
+        IDs : list of str
             A list of unique identifiers for the objects in the catalogue.
-        load_data : function
-            A function which takes ID as an argument and returns the model
-            spectrum and photometry. Spectrum should come first and be an
-            array with a column of wavelengths in Angstroms, a column of
-            fluxes in erg/s/cm^2/A and a column of flux errors in the same
-            units. Photometry should come second and be an array with a
-            column of fluxes in microjanskys and a column of flux errors
+        load_data : callable
+            A function which takes ``ID`` as an argument and returns the
+            model spectrum and photometry. Spectrum should come first and
+            be an array with a column of wavelengths in Angstroms, a column
+            of fluxes in erg/s/cm^2/A and a column of flux errors in the
+            same units. Photometry should come second and be an array with
+            a column of fluxes in microjanskys and a column of flux errors
             in the same units.
         spectrum_exists : bool, optional
             If the objects do not have spectroscopic data, set this to
@@ -890,18 +1422,18 @@ class AtlasFitter:
             ``False``. In this case, ``load_data()`` should only return a
             spectrum. By default ``True``.
         make_plots : bool, optional
-            Whether to make output plots for each object; by default
+            Whether to make output plots for each object. By default
             ``False``.
-        cat_filt_list : ArrayLike | None, optional
+        cat_filt_list : array_like, optional
             The ``filt_list``, or a list of ``filt_list`` for the
-            catalogue, by default ``None``.
+            catalogue. By default ``None``.
         vary_filt_list : bool, optional
             If ``True``, each object has a different filter list, as
             described in ``cat_filt_list``, which must have
-            ``len(cat_filt_list)==len(IDs)``. By default ``False``.
-        redshifts : ArrayLike | None, optional
-            A list of values of redshift for each object to be fixed to,
-            by default ``None``.
+            ``len(cat_filt_list) == len(IDs)``. By default ``False``.
+        redshifts : array_like of float, optional
+            A list of values of redshift for each object to be fixed to.
+            By default ``None``.
         redshift_range : float, optional
             If this is set, the redshift for each object will be assigned
             a uniform prior centred on the value in ``redshifts``, within
@@ -913,40 +1445,39 @@ class AtlasFitter:
             for fitting more than one model configuration to the same
             data. Note that the posterior outputs are already saved into a
             subfolder following the `bagpipes` convention of
-            ``{out_path} / pipes``.
-        analysis_function : function | None, optional
+            ``{out_path} / pipes``. By default ``"."``.
+        analysis_function : callable, optional
             A function to be run on each completed fit. This function must
-            take the fit object as its only argument. By default None.
+            take the fit object as its only argument. By default ``None``.
         n_posterior : int, optional
             How many equally weighted samples should be generated from the
-            posterior once fitting is complete. Default is 500.
+            posterior once fitting is complete. By default 500.
         full_catalogue : bool, optional
             This adds minimum :math:`{\\chi^2}` values and rest-frame UVJ
             magnitudes to the output catalogue. However, as this requires
             the model spectrum to be calculated, it can significantly
-            increase the time taken. By default, ``False``.
-        load_indices : function | str | None, optional
+            increase the time taken. By default ``False``.
+        load_indices : callable or str, optional
             Load spectral index information for the galaxy. This can
             either be a function which takes the galaxy ``ID`` and returns
             index values in the same order as they are defined in
             ``index_list``, or the str ``"from_spectrum"``, in which case
             the code will measure the indices from the observed spectrum
             for the galaxy. By default ``None``.
-        index_list : list | None, optional
-            A list of dicts containining definitions for spectral indices,
-            by default `None``.
+        index_list : list of dict, optional
+            A list of dicts containing definitions for spectral indices.
+            By default ``None``.
         parallel : int, optional
-            The number of processes to use when generating the model grid.
+            The number of processes to use when fitting the catalogue.
             By default this is 0, and the code will run on a single
             process. If set to an integer less than 0, this will run on
             the number of cores returned by `multiprocessing.cpu_count`.
-        min_uncertainties : dict | None, optional
+        min_uncertainties : dict, optional
             A dictionary containing the (partial) names of the parameters
             as keys, and the standard deviation of the additional
-            uncertainty. If ``None``, the posterior samples will not be
-            modified. By default, this is set by ``default_min_errs``.
+            uncertainty. If ``None`` (default), the posterior samples will
+            not be modified (see ``default_min_errs`` for suggested values).
         """
-
         self.IDs = np.array(IDs).astype(str)
         self.load_data = load_data
         self.spectrum_exists = spectrum_exists
@@ -965,15 +1496,14 @@ class AtlasFitter:
         self.index_list = index_list
 
         self.n_objects = len(self.IDs)
-        self.done = np.zeros(self.IDs.shape[0]).astype(bool)
+        self.done = np.zeros(self.IDs.shape[0], dtype=bool)
         self.cat = None
         self.vars = None
 
-        (self.out_path / "pipes" / "posterior" / self.run).mkdir(
-            exist_ok=True, parents=True
-        )
+        posterior_parent_path = self.out_path / "pipes" / "posterior" / self.run
+        posterior_parent_path.mkdir(exist_ok=True, parents=True)
         if self.overwrite:
-            for file in (self.out_path / "pipes" / "posterior" / self.run).iterdir():
+            for file in posterior_parent_path.iterdir():
                 file.unlink()
 
         self._setup_vars()
@@ -989,45 +1519,126 @@ class AtlasFitter:
             n_proc = parallel
 
         print(
-            f"Fitting {self.n_objects} objects using {n_proc} process{"es" if n_proc>1 else ""}."
+            f"Fitting {self.n_objects} objects using {n_proc} process"
+            f"{'es' if n_proc > 1 else ''}."
         )
 
-        inputs = zip(
-            self.IDs,
-            cat_filt_list if vary_filt_list else repeat(cat_filt_list),
-            (
-                self.redshifts
-                if hasattr(self.redshifts, "__iter__")
-                else repeat(self.redshifts if self.redshifts is not None else None)
-            ),
-        )
-        mapped_fn = partial(
-            fit_object,
-            load_data=self.load_data,
-            spectrum_exists=self.spectrum_exists,
-            photometry_exists=self.photometry_exists,
-            load_indices=self.load_indices,
-            posterior_parent_path=self.out_path / "pipes" / "posterior" / self.run,
-            redshift_range=self.redshift_range,
-            fit_instructions=self.fit_instructions,
-            out_path=self.out_path,
-            run=self.run,
-            n_posterior=self.n_posterior,
-            vars=self.vars,
-            full_catalogue=self.full_catalogue,
-            rng_seed=self.seed,
-            params=self.params,
-            vary_filt_list=vary_filt_list,
+        # Pre-stringify fit_instructions once instead of once per object
+        np.set_printoptions(threshold=10**7)
+        fit_instructions_str = str(self.fit_instructions)
+        np.set_printoptions(threshold=10**4)
+
+        # Precompute filter effective wavelengths once to avoid per-object filter I/O
+        eff_wavs: NDArray[np.float64] | None = None
+        if (
+            photometry_exists
+            and not spectrum_exists
+            and load_indices is None
+            and not vary_filt_list
+            and cat_filt_list is not None
+        ):
+            eff_wavs = np.asarray(
+                filters.filter_set(cat_filt_list).eff_wavs, dtype=float
+            )
+
+        z_iter = (
+            self.redshifts
+            if hasattr(self.redshifts, "__iter__")
+            else repeat(self.redshifts if self.redshifts is not None else None)
         )
 
-        self.initialise_process_pool(n_proc)
+        # Fast in-process path when n_proc == 1 (no Pool or SharedMemory overhead)
+        if n_proc == 1:
+            need_full_sed = self.full_catalogue or any(
+                v in ("UV_colour", "VJ_colour") for v in self.vars
+            )
+            local_spec_gen: BagpipesSpecGenerator | None = None
+            if (
+                self.shared_derived_atlas is None or need_full_sed
+            ) and not vary_filt_list:
+                if self._local_spec_gen is None:
+                    self._local_spec_gen = BagpipesSpecGenerator(
+                        fit_instructions=self.fit_instructions, **self.model_kwargs
+                    )
+                local_spec_gen = self._local_spec_gen
 
-        fit_data = self.process_pool.starmap(
-            mapped_fn, tqdm(inputs, total=len(self.IDs))
-        )
-        self.cat = Table(
-            names=col_names,
-            data=fit_data,
-        )
+            filt_iter = cat_filt_list if vary_filt_list else repeat(cat_filt_list)
+            fit_data = [
+                fit_object(
+                    ID=obj_id,
+                    filt_list=fl,
+                    z=z_val,
+                    load_data=self.load_data,
+                    posterior_parent_path=posterior_parent_path,
+                    out_path=self.out_path,
+                    spectrum_exists=self.spectrum_exists,
+                    photometry_exists=self.photometry_exists,
+                    load_indices=self.load_indices,
+                    index_list=self.index_list,
+                    redshift_range=self.redshift_range,
+                    fit_instructions=self.fit_instructions,
+                    run=self.run,
+                    n_posterior=self.n_posterior,
+                    full_catalogue=self.full_catalogue,
+                    vars=self.vars,
+                    rng_seed=self.seed,
+                    params=self.params,
+                    vary_filt_list=vary_filt_list,
+                    fit_instructions_str=fit_instructions_str,
+                    eff_wavs=eff_wavs,
+                    z_param_idx=self._z_param_idx,
+                    massformed_idxs=self._massformed_idxs,
+                    model_atlas=self.shared_model_atlas,
+                    param_samples=self.shared_param_samples,
+                    derived_atlas=self.shared_derived_atlas,
+                    spec_gen=local_spec_gen,
+                )
+                for obj_id, fl, z_val in tqdm(
+                    zip(self.IDs, filt_iter, z_iter), total=self.n_objects
+                )
+            ]
+        else:
+            worker_cfg = {
+                "load_data": self.load_data,
+                "posterior_parent_path": posterior_parent_path,
+                "out_path": self.out_path,
+                "spectrum_exists": self.spectrum_exists,
+                "photometry_exists": self.photometry_exists,
+                "load_indices": self.load_indices,
+                "index_list": self.index_list,
+                "redshift_range": self.redshift_range,
+                "fit_instructions": self.fit_instructions,
+                "fit_instructions_str": fit_instructions_str,
+                "model_kwargs": self.model_kwargs,
+                "run": self.run,
+                "n_posterior": self.n_posterior,
+                "full_catalogue": self.full_catalogue,
+                "vars": self.vars,
+                "rng_seed": self.seed,
+                "params": self.params,
+                "vary_filt_list": vary_filt_list,
+                "cat_filt_list": None if vary_filt_list else cat_filt_list,
+                "eff_wavs": eff_wavs,
+                "z_param_idx": self._z_param_idx,
+                "massformed_idxs": self._massformed_idxs,
+            }
 
+            self.initialise_process_pool(n_proc, worker_cfg=worker_cfg)
+
+            tasks = zip(
+                self.IDs,
+                cat_filt_list if vary_filt_list else repeat(None),
+                z_iter,
+            )
+            chunksize = max(1, min(32, self.n_objects // (n_proc * 8) or 1))
+            fit_data = list(
+                tqdm(
+                    self.process_pool.imap(
+                        _fit_object_task, tasks, chunksize=chunksize
+                    ),
+                    total=self.n_objects,
+                )
+            )
+
+        self.cat = Table(names=col_names, data=fit_data)
         self.cat.write(self.out_path / f"{self.run}.fits", overwrite=self.overwrite)

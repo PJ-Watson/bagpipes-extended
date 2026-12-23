@@ -647,23 +647,60 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         resampling stage.
         """
 
+        # zplusone = model_comp["redshift"] + 1.0
+
+        # if "veldisp" in model_comp:
+        #     vres = 3 * 10**5 / config.R_spec / 2.0
+        #     sigma_pix = model_comp["veldisp"] / vres
+        #     k_size = 4 * int(sigma_pix + 1)
+        #     x_kernel_pix = np.arange(-k_size, k_size + 1)
+
+        #     kernel = np.exp(-(x_kernel_pix**2) / (2 * sigma_pix**2))
+        #     kernel /= np.trapezoid(kernel)  # Explicitly normalise kernel
+
+        #     spectrum = np.convolve(self.spectrum_full, kernel, mode="valid")
+        #     redshifted_wavs = zplusone * self.wavelengths[k_size:-k_size]
+
+        # else:
+        #     spectrum = self.spectrum_full
+        #     redshifted_wavs = zplusone * self.wavelengths
+
+        # In ExtendedModelGalaxy._calculate_spectrum:
         zplusone = model_comp["redshift"] + 1.0
 
+        # Determine kernel padding first (cache kernel keyed by veldisp)
+        k_size = 0
         if "veldisp" in model_comp:
-            vres = 3 * 10**5 / config.R_spec / 2.0
-            sigma_pix = model_comp["veldisp"] / vres
-            k_size = 4 * int(sigma_pix + 1)
-            x_kernel_pix = np.arange(-k_size, k_size + 1)
+            veldisp = model_comp["veldisp"]
+            if getattr(self, "_cached_veldisp", None) != veldisp:
+                vres = 3e5 / config.R_spec / 2.0
+                sigma_pix = veldisp / vres
+                k_size = 4 * int(sigma_pix + 1)
+                x_k = np.arange(-k_size, k_size + 1)
+                kernel = np.exp(-(x_k**2) / (2.0 * sigma_pix**2))
+                kernel /= np.trapezoid(kernel)
+                self._cached_veldisp = veldisp
+                self._cached_veldisp_kernel = (k_size, kernel)
+            k_size, kernel = self._cached_veldisp_kernel
 
-            kernel = np.exp(-(x_kernel_pix**2) / (2 * sigma_pix**2))
-            kernel /= np.trapezoid(kernel)  # Explicitly normalise kernel
+        # Slice to only the rest-frame region needed for self.spec_wavs (+ margin)
+        rest_lo = self.spec_wavs[0] / zplusone
+        rest_hi = self.spec_wavs[-1] / zplusone
+        i0 = max(0, int(np.searchsorted(self.wavelengths, rest_lo)) - k_size - 4)
+        i1 = min(
+            self.wavelengths.size,
+            int(np.searchsorted(self.wavelengths, rest_hi)) + k_size + 5,
+        )
 
-            spectrum = np.convolve(self.spectrum_full, kernel, mode="valid")
-            redshifted_wavs = zplusone * self.wavelengths[k_size:-k_size]
+        wav_sub = self.wavelengths[i0:i1]
+        spec_sub = self.spectrum_full[i0:i1]
 
+        if k_size > 0:
+            spectrum = np.convolve(spec_sub, kernel, mode="valid")
+            redshifted_wavs = zplusone * wav_sub[k_size:-k_size]
         else:
-            spectrum = self.spectrum_full
-            redshifted_wavs = zplusone * self.wavelengths
+            spectrum = spec_sub
+            redshifted_wavs = zplusone * wav_sub
 
         if "R_curve" in model_comp:
             oversample = 4  # Number of samples per FWHM at resolution R
@@ -853,24 +890,33 @@ class BagpipesSpecGenerator(object):
         # Find the dimensionality of the fit
         self.ndim = len(self.params)
 
-    def update_model_components(self, param: ArrayLike) -> dict:
+    def update_model_components(self, param: ArrayLike, in_place: bool = False) -> dict:
         """
         Update a model object with the current parameters.
 
         Parameters
         ----------
-        param : ArrayLike
+        param : array_like
             The array of parameters to be updated.
+        in_place : bool
+            Whether the components should be updated in place or if a new
+            object should be created. If ``True`` ``self.model_components``
+            will be modified, else a new dict will be returned (the default
+            behaviour).
 
         Returns
         -------
         dict
             The updated components for a model galaxy.
         """
-        comps = {
-            k: v.copy() if isinstance(v, dict) else v
-            for k, v in self.model_components.items()
-        }
+        comps = (
+            self.model_components
+            if in_place
+            else {
+                k: v.copy() if isinstance(v, dict) else v
+                for k, v in self.model_components.items()
+            }
+        )
 
         for i, key in self._top_level_params:
             comps[key] = param[i]
@@ -954,7 +1000,8 @@ class BagpipesSpecGenerator(object):
         param_vector: ArrayLike,
         return_sfh_unphysical: bool = True,
         fast_spec_only: bool = True,
-    ) -> ArrayLike:
+        out: np.ndarray | None = None,
+    ) -> np.ndarray:
         """
         Regenerate a model spectrum from a sampled parameter vector.
 
@@ -969,6 +1016,9 @@ class BagpipesSpecGenerator(object):
             Only perform the operations necessary to generate a model
             spectrum (i.e. do not calculate derived quantities). By
             default ``True``.
+        out : ndarray of float, optional
+            If not ``None``, the output spectrum will be placed in this
+            array.
 
         Returns
         -------
@@ -978,17 +1028,15 @@ class BagpipesSpecGenerator(object):
             is unphysical.
         """
 
-        new_comps = self.update_model_components(param_vector)
+        new_comps = self.update_model_components(param_vector, in_place=True)
 
         if self.model_gal is None:
             self.model_gal = ExtendedModelGalaxy(
                 new_comps, spec_wavs=self.spec_wavs, **self.model_kwargs
             )
+        else:
+            self.model_gal.update(new_comps, fast_spec_only=fast_spec_only)
 
-        self.model_gal.update(
-            new_comps,
-            fast_spec_only=fast_spec_only,
-        )
         if fast_spec_only:
             if self.model_gal.sfh.unphysical and not self.model_gal.agn:
                 self.model_gal.photometry = np.zeros(len(self.model_gal.filt_list))
@@ -997,10 +1045,12 @@ class BagpipesSpecGenerator(object):
 
         phot = self.model_gal.photometry
         if return_sfh_unphysical:
-            if self._phot_out is None:
-                self._phot_out = np.empty(phot.size + 1, dtype=float)
-            self._phot_out[:-1] = phot
-            self._phot_out[-1] = float(self.model_gal.sfh.unphysical)
-            return self._phot_out.copy()
+            target = out if out is not None else np.empty(phot.size + 1, dtype=float)
+            target[:-1] = phot
+            target[-1] = float(self.model_gal.sfh.unphysical)
+            return target
 
+        if out is not None:
+            out[:] = phot
+            return out
         return np.array(phot, copy=True)
