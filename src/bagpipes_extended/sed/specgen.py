@@ -383,12 +383,9 @@ class ExtendedSFH(BagpipesSFH):
             return
 
         # ceh: Chemical enrichment history object
-        if hasattr(self, "ceh") and hasattr(self.ceh, "update"):
-            self.ceh.update(self.model_components, self.component_weights)
-        else:
-            self.ceh = chemical_enrichment_history(
-                self.model_components, self.component_weights
-            )
+        self.ceh = chemical_enrichment_history(
+            self.model_components, self.component_weights
+        )
 
         # Clear derived quantities so they are recalculated when accessed
         for name in BagpipesSFH.derived_quantities:
@@ -507,7 +504,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
                 self.wavelengths, model_components["nebular"]["velshift"]
             )
 
-            if exact_line_phot and hasattr(self, "_setup_line_photometry"):
+            if exact_line_phot:
                 self._setup_line_photometry(model_components["nebular"]["velshift"])
 
             if "metallicity" in model_components["nebular"]:

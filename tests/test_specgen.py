@@ -681,3 +681,64 @@ class TestGenEmlineSpectra:
         # H-alpha at z=4.0 (~32814 A) is completely outside [5800, 6400] A
         em_oob = gen.gen_emline_spectra(line_dict, 4.0, lines=_HA_LINE)
         assert np.all(em_oob == 0.0)
+
+
+def test_galaxies_lazy_derived_quantities_and_invalidation() -> None:
+    """
+    Verify extra SFH derived quantities work lazily and clear on update.
+
+    Confirms that importing `bagpipes_extended.sed.galaxies` registers
+    ``sfr10``, ``sfr100``, ``tform10``, ``tform50``, and ``tform90`` in
+    `bagpipes.models.star_formation_history.derived_quantities`, that
+    they can be accessed before any original attribute, and that
+    `ExtendedSFH.update` clears cached values so subsequent accesses
+    return updated results.
+    """
+    from bagpipes.models import star_formation_history as BagpipesSFH
+
+    import bagpipes_extended.sed.galaxies  # noqa: F401
+    from bagpipes_extended.sed.specgen import ExtendedSFH
+
+    extra_vars = ("sfr10", "sfr100", "tform10", "tform50", "tform90")
+    for var in extra_vars:
+        assert var in BagpipesSFH.derived_quantities
+
+    model_a = {
+        "redshift": 0.5,
+        "exponential": {
+            "massformed": 9.0,
+            "age": 0.5,
+            "tau": 0.3,
+            "metallicity": 0.4,
+        },
+    }
+    sfh = ExtendedSFH(deepcopy(model_a))
+
+    # Access an extra attribute first before any original derived quantity
+    t50_a = sfh.tform50
+    assert np.isfinite(t50_a)
+    sfr10_a = sfh.sfr10
+    sfr100_a = sfh.sfr100
+    t10_a = sfh.tform10
+    t90_a = sfh.tform90
+
+    model_b = {
+        "redshift": 0.5,
+        "exponential": {
+            "massformed": 10.0,
+            "age": 2.0,
+            "tau": 0.3,
+            "metallicity": 0.4,
+        },
+    }
+    sfh.update(deepcopy(model_b))
+
+    for var in extra_vars:
+        assert var not in sfh.__dict__
+
+    assert np.isfinite(sfh.tform50)
+    assert sfh.tform50 != t50_a
+    assert sfh.tform10 != t10_a
+    assert sfh.tform90 != t90_a
+    assert sfh.sfr10 != sfr10_a
+    assert sfh.sfr100 != sfr100_a

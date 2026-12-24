@@ -26,7 +26,7 @@ dependencies = [
     "tqdm>=4.66",
     "scipy>=1.18",
     "Cython>=3",
-    "bagpipes>=1.3.6",
+    "bagpipes>=1.5.0",
     "psutil"
 ]
 

@@ -111,6 +111,18 @@ def mod_calculate_derived_quantities(self):
 bagpipes_star_formation_history._calculate_derived_quantities = (
     mod_calculate_derived_quantities
 )
+bagpipes_star_formation_history.derived_quantities = tuple(
+    dict.fromkeys(
+        (
+            *bagpipes_star_formation_history.derived_quantities,
+            "sfr10",
+            "sfr100",
+            "tform10",
+            "tform50",
+            "tform90",
+        )
+    )
+)
 
 
 def mod_get_advanced_quantities(self):
@@ -261,10 +273,6 @@ def mod_get_basic_quantities(self):
         param = self.samples2d[self.indices[i], :]
         self.fitted_model._update_model_components(param)
         self.sfh.update(self.fitted_model.model_components)
-        # In Bagpipes 1.3.6 update() runs _calculate_derived_quantities(); in 1.5.0
-        # update() clears cached derived attributes so we compute them once here.
-        if "stellar_mass" not in self.sfh.__dict__:
-            mod_calculate_derived_quantities(self.sfh)
 
         for q in quantity_names:
             self.samples[q][i] = getattr(self.sfh, q)

@@ -47,11 +47,6 @@ def _extract_sfh_derived(sfh, out_row: np.ndarray) -> None:
         out_row[:] = np.nan
         return
 
-    # Bagpipes 1.5.0 computes derived quantities lazily on attribute access;
-    # Bagpipes 1.3.6 requires calling _calculate_derived_quantities() explicitly.
-    if not hasattr(type(sfh), "derived_quantities"):
-        sfh._calculate_derived_quantities()
-
     for j, var in enumerate(_SFH_DERIVED_VARS):
         out_row[j] = getattr(sfh, var)
 
