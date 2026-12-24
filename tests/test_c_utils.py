@@ -202,13 +202,15 @@ class TestEdgeCasesAndValidation:
         expected_scaling, expected_chisq = numpy_calc_scaling_and_chisq(
             models, obs, inv_sig_sq
         )
-        actual_scaling, actual_chisq = array_ops.calc_scaling_and_chisq(
+        actual_scaling, actual_chisq, actual_denom = array_ops.calc_scaling_and_chisq(
             models, obs, inv_sig_sq
         )
+        expected_denom = np.sum((models**2) * inv_sig_sq, axis=1)
         np.testing.assert_allclose(
             actual_scaling, expected_scaling, rtol=1e-12, atol=1e-12
         )
         np.testing.assert_allclose(actual_chisq, expected_chisq, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(actual_denom, expected_denom, rtol=1e-12, atol=1e-12)
 
     def test_negative_and_zero_observations_clamp_scaling(self) -> None:
         """Verify non-negative scaling clamping for negative and zero obs."""
@@ -228,7 +230,9 @@ class TestEdgeCasesAndValidation:
             np.array([0.5, -2.0, -0.1], dtype=np.float64),
         ):
             obs_norm_sq = float(np.sum((obs**2) * inv_sig_sq))
-            scaling, chisq = array_ops.calc_scaling_and_chisq(models, obs, inv_sig_sq)
+            scaling, chisq, _ = array_ops.calc_scaling_and_chisq(
+                models, obs, inv_sig_sq
+            )
             expected_scaling = np.maximum(
                 numpy_calc_scaling(models, obs, inv_sig_sq), 0.0
             )
@@ -250,8 +254,11 @@ class TestEdgeCasesAndValidation:
         obs = np.array([2.0, 4.0, 6.0], dtype=np.float64)
         inv_sig_sq = np.array([1.0, 1.0, 1.0], dtype=np.float64)
 
-        scaling, chisq = array_ops.calc_scaling_and_chisq(models, obs, inv_sig_sq)
+        scaling, chisq, denom = array_ops.calc_scaling_and_chisq(
+            models, obs, inv_sig_sq
+        )
         assert scaling[0] == 0.0
+        assert denom[0] == 0.0
         np.testing.assert_allclose(chisq[0], np.sum((obs**2) * inv_sig_sq), rtol=1e-12)
         np.testing.assert_allclose(scaling[1], 2.0, rtol=1e-12)
         np.testing.assert_allclose(chisq[1], 0.0, atol=1e-12)
@@ -266,13 +273,13 @@ class TestEdgeCasesAndValidation:
         )
         inv_sig_sq_f64 = np.full(10, 1e42, dtype=np.float64)
 
-        s_ref, c_ref = array_ops.calc_scaling_and_chisq(
+        s_ref, c_ref, _ = array_ops.calc_scaling_and_chisq(
             models_f64, obs_f64, inv_sig_sq_f64
         )
-        s_f32, c_f32 = array_ops.calc_scaling_and_chisq(
+        s_f32, c_f32, _ = array_ops.calc_scaling_and_chisq(
             models_f32, obs_f64, inv_sig_sq_f64
         )
-        s_f32_obs32, c_f32_obs32 = array_ops.calc_scaling_and_chisq(
+        s_f32_obs32, c_f32_obs32, _ = array_ops.calc_scaling_and_chisq(
             models_f32, obs_f64.astype(np.float32), inv_sig_sq_f64
         )
 
@@ -292,13 +299,13 @@ class TestEdgeCasesAndValidation:
         obs = np.ones(4, dtype=np.float64)
         inv = np.ones(4, dtype=np.float64)
 
-        s, c = array_ops.calc_scaling_and_chisq(empty_models, obs, inv)
-        assert s.shape == (0,) and c.shape == (0,)
+        s, c, d = array_ops.calc_scaling_and_chisq(empty_models, obs, inv)
+        assert s.shape == (0,) and c.shape == (0,) and d.shape == (0,)
 
-        s, c = array_ops.calc_scaling_and_chisq(
+        s, c, d = array_ops.calc_scaling_and_chisq(
             zero_obs_models, np.empty(0), np.empty(0)
         )
-        assert np.all(s == 0.0) and np.all(c == 0.0)
+        assert np.all(s == 0.0) and np.all(c == 0.0) and np.all(d == 0.0)
 
         models = np.ones((3, 4), dtype=np.float64)
         with pytest.raises(ValueError, match="Dimension mismatch"):
@@ -308,3 +315,92 @@ class TestEdgeCasesAndValidation:
 
         with pytest.raises(ValueError, match="number of dimensions"):
             array_ops.calc_scaling_and_chisq(models, np.ones((2, 2)), inv)
+
+    def test_unscaled_mode_and_scalar_bounds(self) -> None:
+        """Verify scale_models=False and scalar (a_lo, a_hi) bound clamping."""
+        rng = np.random.default_rng(seed=11)
+        models_f64 = rng.uniform(0.5, 5.0, size=(20, 6)).astype(np.float64)
+        models_f32 = models_f64.astype(np.float32)
+        obs = rng.uniform(0.5, 5.0, size=6).astype(np.float64)
+        inv = rng.uniform(0.5, 3.0, size=6).astype(np.float64)
+
+        expected_denom = np.sum((models_f64**2) * inv, axis=1)
+        expected_unscaled = np.sum(((models_f64 - obs) ** 2) * inv, axis=1)
+
+        su, cu, du = array_ops.calc_scaling_and_chisq(
+            models_f64, obs, inv, scale_models=False
+        )
+        np.testing.assert_allclose(su, np.ones(20), rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(cu, expected_unscaled, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(du, expected_denom, rtol=1e-12, atol=1e-12)
+
+        su32, cu32, du32 = array_ops.calc_scaling_and_chisq(
+            models_f32, obs, inv, scale_models=False
+        )
+        np.testing.assert_allclose(su32, np.ones(20), rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(cu32, expected_unscaled, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(du32, expected_denom, rtol=1e-5, atol=1e-5)
+
+        empty = np.empty((0, 6), dtype=np.float64)
+        se, ce, de = array_ops.calc_scaling_and_chisq(
+            empty, obs, inv, scale_models=False
+        )
+        assert se.shape == (0,) and ce.shape == (0,) and de.shape == (0,)
+
+        zero_obs = np.empty((3, 0), dtype=np.float64)
+        sz, cz, dz = array_ops.calc_scaling_and_chisq(
+            zero_obs, np.empty(0), np.empty(0), scale_models=False
+        )
+        assert np.all(sz == 1.0) and np.all(cz == 0.0) and np.all(dz == 0.0)
+
+        # Scalar bounds clamping: model 0 below a_lo, model 1 interior,
+        # model 2 above a_hi, model 3 negative numerator (stays a_star=0.0),
+        # model 4 zero row (stays a_star=0.0).
+        b_models = np.array(
+            [
+                [10.0, 10.0],
+                [0.6, 0.6],
+                [0.2, 0.2],
+                [0.0, 5.0],
+                [0.0, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        b_obs = np.array([2.0, -0.5], dtype=np.float64)
+        b_inv = np.array([1.0, 2.0], dtype=np.float64)
+        a_lo, a_hi = 0.25, 0.75
+
+        a_star, chisq_clamped, denom = array_ops.calc_scaling_and_chisq(
+            b_models, b_obs, b_inv, scale_models=True, a_lo=a_lo, a_hi=a_hi
+        )
+        raw_num = b_models @ (b_obs * b_inv)
+        raw_denom = np.sum((b_models**2) * b_inv, axis=1)
+        expected_a_star = np.where(
+            (raw_denom > 0.0) & (raw_num > 0.0),
+            np.divide(
+                raw_num, raw_denom, out=np.zeros_like(raw_num), where=raw_denom > 0.0
+            ),
+            0.0,
+        )
+        # Positive optimal scalings are clamped; non-positive/zero remain 0.0
+        a_eff = np.where(
+            expected_a_star > 0.0, np.clip(expected_a_star, a_lo, a_hi), 0.0
+        )
+        expected_chisq = numpy_calc_chisq(b_models, b_obs, b_inv, a_eff)
+
+        assert expected_a_star[0] < a_lo
+        assert a_lo < expected_a_star[1] < a_hi
+        assert expected_a_star[2] > a_hi
+        assert a_star[3] == 0.0
+        assert a_star[4] == 0.0
+
+        np.testing.assert_allclose(a_star, expected_a_star, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(denom, raw_denom, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            chisq_clamped, expected_chisq, rtol=1e-12, atol=1e-12
+        )
+
+        with pytest.raises(ValueError, match="a_lo"):
+            array_ops.calc_scaling_and_chisq(
+                b_models, b_obs, b_inv, scale_models=True, a_lo=1.5, a_hi=0.5
+            )

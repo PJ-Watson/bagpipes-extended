@@ -23,7 +23,11 @@ from bagpipes.fitting.prior import prior
 from numpy.typing import ArrayLike, DTypeLike
 from tqdm import tqdm
 
-from bagpipes_extended.sed import _SFH_DERIVED_VARS, _VALID_PHOT_UNITS
+from bagpipes_extended.sed import (
+    _SFH_DERIVED_VARS,
+    _VALID_PHOT_UNITS,
+    _process_fit_instructions,
+)
 from bagpipes_extended.sed.specgen import BagpipesSpecGenerator
 
 __all__ = ["AtlasGenerator"]
@@ -52,8 +56,45 @@ def _extract_sfh_derived(sfh, out_row: np.ndarray) -> None:
         out_row[j] = getattr(sfh, var)
 
 
+def _build_full_param_vector(
+    sampled_vec: np.ndarray,
+    full_buf: np.ndarray,
+    factored_idx: int | None,
+    factored_ref: float | None,
+    sample_idxs: list[int],
+) -> np.ndarray:
+    """
+    Populate ``full_buf`` with ``sampled_vec`` and any factored mass.
+
+    Parameters
+    ----------
+    sampled_vec : ndarray of float, shape (sampled_ndim,)
+        Physical parameter values for the sampled dimensions.
+    full_buf : ndarray of float, shape (ndim,)
+        Preallocated output buffer matching the full model parameter list.
+    factored_idx : int or None
+        Index of the factored ``massformed`` parameter in ``full_buf``.
+    factored_ref : float or None
+        Reference ``log10`` mass placed at ``factored_idx`` when set.
+    sample_idxs : list of int
+        Target indices in ``full_buf`` corresponding to ``sampled_vec``.
+
+    Returns
+    -------
+    ndarray of float, shape (ndim,)
+        The updated ``full_buf`` array.
+    """
+    if factored_idx is None:
+        full_buf[:] = sampled_vec
+    else:
+        full_buf[factored_idx] = factored_ref
+        if sample_idxs:
+            full_buf[sample_idxs] = sampled_vec
+    return full_buf
+
+
 def init_worker(
-    shared_init_params_name: str,
+    shared_init_params_name: str | None,
     shared_init_params_shape: tuple[int, ...],
     shared_model_atlas_name: str,
     shared_model_atlas_shape: tuple[int, ...],
@@ -62,9 +103,12 @@ def init_worker(
     prior_args: tuple,
     shared_derived_atlas_name: str | None = None,
     shared_derived_atlas_shape: tuple[int, ...] | None = None,
+    full_ndim: int | None = None,
+    factored_mass_idx: int | None = None,
+    factored_mass_ref: float | None = None,
 ):
     """
-    Initialize global objects within an isolated worker process.
+    Initialise global objects within an isolated worker process.
 
     This function attaches the running process to existing system shared
     memory blocks and creates local instances of the
@@ -91,9 +135,18 @@ def init_worker(
     prior_args : tuple
         Arguments required to initialise `~bagpipes.fitting.prior`.
     shared_derived_atlas_name : str | None, optional
-        Optional shared memory block name for precomputed SFH derived values.
+        Optional shared memory block name for precomputed SFH derived
+        values.
     shared_derived_atlas_shape : tuple of int | None, optional
         Shape of the optional derived-quantities array.
+    full_ndim : int | None, optional
+        Full number of model parameters including any factored
+        ``massformed`` parameter.
+    factored_mass_idx : int | None, optional
+        Column index of a factored ``massformed`` parameter fixed to
+        ``factored_mass_ref`` during atlas generation.
+    factored_mass_ref : float | None, optional
+        Reference ``log10`` mass used when ``factored_mass_idx`` is set.
     """
 
     global _threadpool_limiter
@@ -105,13 +158,17 @@ def init_worker(
         _threadpool_limiter = None
 
     global shm_init_params, shared_init_params
-    shm_init_params = shared_memory.SharedMemory(
-        name=shared_init_params_name, create=False
-    )
-    atexit.register(shm_init_params.close)
-    shared_init_params = np.ndarray(
-        shared_init_params_shape, dtype=float, buffer=shm_init_params.buf
-    )
+    if shared_init_params_name is not None:
+        shm_init_params = shared_memory.SharedMemory(
+            name=shared_init_params_name, create=False
+        )
+        atexit.register(shm_init_params.close)
+        shared_init_params = np.ndarray(
+            shared_init_params_shape, dtype=float, buffer=shm_init_params.buf
+        )
+    else:
+        shm_init_params = None
+        shared_init_params = np.empty(shared_init_params_shape, dtype=float)
 
     global shm_model_atlas, shared_model_atlas
     shm_model_atlas = shared_memory.SharedMemory(
@@ -143,6 +200,13 @@ def init_worker(
     global prior_inst
     prior_inst = prior(*prior_args)
 
+    global _factored_mass_idx, _factored_mass_ref, _sample_idxs, _full_param_buf
+    _factored_mass_idx = factored_mass_idx
+    _factored_mass_ref = factored_mass_ref
+    ndim = full_ndim if full_ndim is not None else shared_init_params_shape[1]
+    _sample_idxs = [i for i in range(ndim) if i != factored_mass_idx]
+    _full_param_buf = np.empty(ndim, dtype=float)
+
 
 def worker_process_batch(bounds: tuple[int, int]) -> int:
     """
@@ -168,13 +232,16 @@ def worker_process_batch(bounds: tuple[int, int]) -> int:
     start, stop = bounds
 
     for idx in range(start, stop):
-        # Transform the unit cube to physical parameters
-        param_vector = prior_inst.transform(shared_init_params[idx])
-
-        # Update the shared memory array of parameters
-        shared_init_params[idx] = param_vector
-        # shared_model_atlas[idx] = spec_generator.sample_phot(param_vector)
-        spec_generator.sample_phot(param_vector, out=shared_model_atlas[idx])
+        sampled_vec = prior_inst.transform(shared_init_params[idx])
+        shared_init_params[idx] = sampled_vec
+        full_vec = _build_full_param_vector(
+            sampled_vec,
+            _full_param_buf,
+            _factored_mass_idx,
+            _factored_mass_ref,
+            _sample_idxs,
+        )
+        spec_generator.sample_phot(full_vec, out=shared_model_atlas[idx])
 
         if shared_derived_atlas is not None:
             _extract_sfh_derived(
@@ -251,8 +318,8 @@ class AtlasGenerator:
         A 2D array, containing for each of the N samples the expected
         photometry for each of the filters in ``filt_list``.
     derived_atlas : ArrayLike | None
-        Optional 2D array of shape ``(N, len(_SFH_DERIVED_VARS))`` populated
-        when ``gen_samples(..., store_derived=True)`` is called.
+        Optional 2D array of shape ``(N, len(_SFH_DERIVED_VARS))``
+        populated when ``gen_samples(..., store_derived=True)`` is called.
 
     Warnings
     --------
@@ -293,7 +360,37 @@ class AtlasGenerator:
 
         self._process_fit_instructions()
 
-        self.prior = prior(self.limits, self.pdfs, self.hyper_params)
+        massformed_idxs = [
+            i for i, name in enumerate(self.params) if "massformed" in name
+        ]
+        mirrored_targets = set(self.mirror_pars.values())
+        can_factor = (
+            len(massformed_idxs) == 1
+            and "agn" not in self.fit_instructions
+            and self.params[massformed_idxs[0]] not in mirrored_targets
+        )
+        if can_factor:
+            mf_idx = massformed_idxs[0]
+            self._factored_mass_idx: int | None = mf_idx
+            self._factored_mass_ref: float | None = 0.5 * (
+                float(self.limits[mf_idx][0]) + float(self.limits[mf_idx][1])
+            )
+        else:
+            self._factored_mass_idx = None
+            self._factored_mass_ref = None
+
+        self._sample_idxs: list[int] = [
+            i for i in range(self.ndim) if i != self._factored_mass_idx
+        ]
+        self.sampled_params: list[str] = [self.params[i] for i in self._sample_idxs]
+        self.sampled_ndim: int = len(self.sampled_params)
+        self._sampled_limits = [self.limits[i] for i in self._sample_idxs]
+        self._sampled_pdfs = [self.pdfs[i] for i in self._sample_idxs]
+        self._sampled_hyper_params = [self.hyper_params[i] for i in self._sample_idxs]
+
+        self.prior = prior(
+            self._sampled_limits, self._sampled_pdfs, self._sampled_hyper_params
+        )
 
         self._model_kwargs = {
             "filt_list": filt_list,
@@ -383,19 +480,25 @@ class AtlasGenerator:
             self.derived_atlas.shape if self.derived_atlas is not None else None
         )
 
+        params_name = (
+            self.shm_init_params.name if self.shm_init_params is not None else None
+        )
         self._process_pool = multiprocessing.Pool(
             processes=cpu_count,
             initializer=init_worker,
             initargs=(
-                self.shm_init_params.name,
+                params_name,
                 self.param_vectors.shape,
                 self.shm_model_atlas.name,
                 self.model_atlas.shape,
                 self.fit_instructions,
                 self._model_kwargs,
-                (self.limits, self.pdfs, self.hyper_params),
+                (self._sampled_limits, self._sampled_pdfs, self._sampled_hyper_params),
                 derived_name,
                 derived_shape,
+                self.ndim,
+                self._factored_mass_idx,
+                self._factored_mass_ref,
             ),
         )
 
@@ -441,7 +544,7 @@ class AtlasGenerator:
             available.
         """
         itemsize = np.dtype(float).itemsize
-        total_req = n_samples * (self.ndim + n_output + n_derived) * itemsize
+        total_req = n_samples * (self.sampled_ndim + n_output + n_derived) * itemsize
         total_avail = psutil.virtual_memory().available
 
         if total_req > total_avail:
@@ -470,6 +573,10 @@ class AtlasGenerator:
             If the sampling method is not recognised.
         """
         n_samples = target.shape[0]
+        d_eff = target.shape[1]
+        if d_eff == 0:
+            return
+
         if sampling == "random":
             self.rng.random(dtype=float, out=target)
             return
@@ -478,15 +585,15 @@ class AtlasGenerator:
 
         if sampling == "lhs":
             try:
-                sampler = qmc.LatinHypercube(d=self.ndim, rng=self.rng)
+                sampler = qmc.LatinHypercube(d=d_eff, rng=self.rng)
             except TypeError:
-                sampler = qmc.LatinHypercube(d=self.ndim, seed=self.rng)
+                sampler = qmc.LatinHypercube(d=d_eff, seed=self.rng)
             target[:] = sampler.random(n=n_samples)
         elif sampling == "sobol":
             try:
-                sampler = qmc.Sobol(d=self.ndim, scramble=True, rng=self.rng)
+                sampler = qmc.Sobol(d=d_eff, scramble=True, rng=self.rng)
             except TypeError:
-                sampler = qmc.Sobol(d=self.ndim, scramble=True, seed=self.rng)
+                sampler = qmc.Sobol(d=d_eff, scramble=True, seed=self.rng)
             target[:] = sampler.random(n=n_samples)
         else:
             raise ValueError(
@@ -536,13 +643,19 @@ class AtlasGenerator:
 
         itemsize = np.dtype(float).itemsize
 
-        self.shm_init_params = self.smm.SharedMemory(
-            size=n_samples * self.ndim * itemsize
-        )
-        self.param_vectors = np.ndarray(
-            (n_samples, self.ndim), dtype=float, buffer=self.shm_init_params.buf
-        )
-        self._fill_unit_cube(self.param_vectors, sampling=sampling)
+        if n_samples * self.sampled_ndim > 0:
+            self.shm_init_params = self.smm.SharedMemory(
+                size=n_samples * self.sampled_ndim * itemsize
+            )
+            self.param_vectors = np.ndarray(
+                (n_samples, self.sampled_ndim),
+                dtype=float,
+                buffer=self.shm_init_params.buf,
+            )
+            self._fill_unit_cube(self.param_vectors, sampling=sampling)
+        else:
+            self.shm_init_params = None
+            self.param_vectors = np.empty((n_samples, self.sampled_ndim), dtype=float)
 
         self.shm_model_atlas = self.smm.SharedMemory(
             size=n_samples * n_output * itemsize
@@ -566,69 +679,16 @@ class AtlasGenerator:
         """
         Load the fit instructions and populate the class attributes.
 
-        Originally from `bagpipes.fitting.fitted_model`.
+        Delegates parsing to
+        `bagpipes_extended.sed._process_fit_instructions`.
         """
-        all_keys = []  # All keys in fit_instructions and subs
-        all_vals = []  # All vals in fit_instructions and subs
-
-        self.params = []  # Parameters to be fitted
-        self.limits = []  # Limits for fitted parameter values
-        self.pdfs = []  # Probability densities within lims
-        self.hyper_params = []  # Hyperparameters of prior distributions
-        self.mirror_pars = {}  # Params which mirror a fitted param
-
-        # Flatten the input fit_instructions dictionary.
-        for key, val in self.fit_instructions.items():
-            if not isinstance(val, dict):
-                all_keys.append(key)
-                all_vals.append(val)
-            else:
-                for sub_key, sub_val in val.items():
-                    all_keys.append(f"{key}:{sub_key}")
-                    all_vals.append(sub_val)
-
-        # Sort the resulting lists alphabetically by parameter name.
-        indices = np.argsort(all_keys)
-        all_vals = [all_vals[i] for i in indices]
-        all_keys.sort()
-
-        # Find parameters to be fitted and extract their priors.
-        for i in range(len(all_vals)):
-            # R_curve cannot be fitted and is either unset or must be a 2D numpy array
-            if all_keys[i] != "R_curve":
-                if isinstance(all_vals[i], tuple):
-                    self.params.append(all_keys[i])
-                    self.limits.append(all_vals[i])  # Limits on prior.
-
-                    # Prior probability densities between these limits.
-                    prior_key = all_keys[i] + "_prior"
-                    if prior_key in all_keys:
-                        self.pdfs.append(all_vals[all_keys.index(prior_key)])
-                    else:
-                        self.pdfs.append("uniform")
-
-                    # Any hyper-parameters of these prior distributions.
-                    self.hyper_params.append({})
-                    prefix = prior_key + "_"
-                    for j in range(len(all_keys)):
-                        if all_keys[j].startswith(prefix):
-                            hyp_key = all_keys[j][len(prefix) :]
-                            self.hyper_params[-1][hyp_key] = all_vals[j]
-
-                # Find any parameters which mirror the value of a fit param.
-                if all_vals[i] in all_keys:
-                    self.mirror_pars[all_keys[i]] = all_vals[i]
-
-                if all_vals[i] == "dirichlet":
-                    n = all_vals[all_keys.index(all_keys[i][:-6])]
-                    comp = all_keys[i].split(":")[0]
-                    for k in range(1, n):
-                        self.params.append(f"{comp}:dirichletr{k}")
-                        self.pdfs.append("uniform")
-                        self.limits.append((0.0, 1.0))
-                        self.hyper_params.append({})
-
-        # Find the dimensionality of the fit
+        (
+            self.params,
+            self.limits,
+            self.pdfs,
+            self.hyper_params,
+            self.mirror_pars,
+        ) = _process_fit_instructions(self.fit_instructions)
         self.ndim = len(self.params)
 
     def gen_samples(
@@ -657,9 +717,9 @@ class AtlasGenerator:
             process. If set to an integer less than 0, this will run on
             the number of cores returned by `multiprocessing.cpu_count`.
         sampling : {"random", "lhs", "sobol"}, optional
-            Unit-hypercube sampling strategy. ``"lhs"`` (Latin Hypercube) or
-            ``"sobol"`` provide lower-discrepancy coverage than pseudorandom
-            sampling. Default is ``"random"``.
+            Unit-hypercube sampling strategy. ``"lhs"`` (Latin Hypercube)
+            or ``"sobol"`` provide lower-discrepancy coverage than
+            pseudorandom sampling. Default is ``"random"``.
         store_derived : bool, optional
             If ``True``, compute and retain the 8 standard SFH derived
             quantities for every model in ``self.derived_atlas``. Default
@@ -713,7 +773,7 @@ class AtlasGenerator:
             n_derived = len(_SFH_DERIVED_VARS) if store_derived else 0
             self._check_memory(n_samples, n_output, n_derived)
 
-            self.param_vectors = np.empty((n_samples, self.ndim), dtype=float)
+            self.param_vectors = np.empty((n_samples, self.sampled_ndim), dtype=float)
             self._fill_unit_cube(self.param_vectors, sampling=sampling)
             self.model_atlas = np.empty((n_samples, n_output), dtype=float)
             self.derived_atlas = (
@@ -723,14 +783,22 @@ class AtlasGenerator:
             local_spec_gen = BagpipesSpecGenerator(
                 fit_instructions=self.fit_instructions, **self._model_kwargs
             )
+            full_buf = np.empty(self.ndim, dtype=float)
             update_step = max(1, min(250, n_samples // 100 or 1))
             with tqdm(total=n_samples, mininterval=0.1) as pbar:
                 for start in range(0, n_samples, update_step):
                     stop = min(start + update_step, n_samples)
                     for idx in range(start, stop):
-                        param_vector = self.prior.transform(self.param_vectors[idx])
-                        self.param_vectors[idx] = param_vector
-                        self.model_atlas[idx] = local_spec_gen.sample_phot(param_vector)
+                        sampled_vec = self.prior.transform(self.param_vectors[idx])
+                        self.param_vectors[idx] = sampled_vec
+                        full_vec = _build_full_param_vector(
+                            sampled_vec,
+                            full_buf,
+                            self._factored_mass_idx,
+                            self._factored_mass_ref,
+                            self._sample_idxs,
+                        )
+                        self.model_atlas[idx] = local_spec_gen.sample_phot(full_vec)
                         if self.derived_atlas is not None:
                             _extract_sfh_derived(
                                 local_spec_gen.model_gal.sfh, self.derived_atlas[idx]
@@ -760,33 +828,22 @@ class AtlasGenerator:
     def write_samples(
         self,
         filepath: PathLike,
-        filter_unphysical: bool = True,
-        sort_by_redshift: bool = True,
-        keep_flag_col: bool = False,
         atlas_dtype: DTypeLike | None = None,
     ) -> None:
         """
-        Write the generated grid to an HDF5 file.
+        Write the prefiltered, redshift-sorted grid to an HDF5 file.
 
-        By default, unphysical and non-finite models are removed and the
-        remaining models are sorted by redshift once at write time, so that
-        downstream fitting avoids repeating this work on every load.
+        Unphysical and non-finite models are dropped, the trailing flag
+        column is stripped, and surviving rows are sorted by ascending
+        ``"redshift"`` when redshift is a sampled parameter. Only the
+        sampled parameter columns are written. When a single linear
+        ``massformed`` parameter was factored out, its reference value and
+        name are stored in HDF5 attributes.
 
         Parameters
         ----------
         filepath : PathLike
             The path to which the grid will be written.
-        filter_unphysical : bool, optional
-            Drop models flagged as unphysical or containing non-finite
-            photometry before writing. Default is ``True``.
-        sort_by_redshift : bool, optional
-            Sort saved models by ascending ``"redshift"`` when redshift is
-            a free parameter. Default is ``True``.
-        keep_flag_col : bool, optional
-            Retain the trailing unphysical-flag column in ``model_atlas``
-            for backward compatibility with existing
-            ``AtlasFitter._load_atlas`` implementations. Default is
-            ``False``.
         atlas_dtype : DTypeLike | None, optional
             Optional dtype cast for ``model_atlas`` on disk (e.g.
             ``np.float32`` to halve file size). Default is ``None``
@@ -796,27 +853,21 @@ class AtlasGenerator:
         if self.param_vectors is None or self.model_atlas is None:
             return
 
-        if filter_unphysical:
-            valid_mask = (self.model_atlas[:, -1] != 1.0) & np.all(
-                np.isfinite(self.model_atlas), axis=-1
-            )
-            valid_idx = np.flatnonzero(valid_mask)
-        else:
-            valid_idx = np.arange(self.model_atlas.shape[0])
+        valid_mask = (self.model_atlas[:, -1] != 1.0) & np.all(
+            np.isfinite(self.model_atlas), axis=-1
+        )
+        valid_idx = np.flatnonzero(valid_mask)
 
-        presorted_z = False
-        if sort_by_redshift and "redshift" in self.params:
-            z_col = self.params.index("redshift")
+        if "redshift" in self.sampled_params:
+            z_col = self.sampled_params.index("redshift")
             valid_idx = valid_idx[np.argsort(self.param_vectors[valid_idx, z_col])]
-            presorted_z = True
 
-        if keep_flag_col:
-            atlas_out = self.model_atlas[valid_idx]
-        else:
-            atlas_out = np.ascontiguousarray(self.model_atlas[valid_idx, :-1])
-
+        atlas_out = np.ascontiguousarray(self.model_atlas[valid_idx, :-1])
         if atlas_dtype is not None:
             atlas_out = atlas_out.astype(atlas_dtype, copy=False)
+
+        n_generated = int(self.model_atlas.shape[0])
+        n_physical = int(valid_idx.size)
 
         with h5py.File(filepath, "w") as file:
             # Necessary for converting large arrays to strings
@@ -825,11 +876,19 @@ class AtlasGenerator:
             file.attrs["model_kwargs"] = str(self._model_kwargs)
             np.set_printoptions(threshold=10**4)
 
-            file.attrs["prefiltered"] = filter_unphysical
-            file.attrs["presorted_redshift"] = presorted_z
-            file.attrs["has_unphysical_flag"] = keep_flag_col
+            file.attrs["n_generated"] = n_generated
+            file.attrs["n_physical"] = n_physical
+            file.attrs["physical_fraction"] = (
+                float(n_physical / n_generated) if n_generated > 0 else 0.0
+            )
+            file.attrs["massformed_factored"] = bool(
+                self._factored_mass_idx is not None
+            )
+            if self._factored_mass_idx is not None:
+                file.attrs["massformed_ref"] = float(self._factored_mass_ref)
+                file.attrs["massformed_param"] = self.params[self._factored_mass_idx]
 
-            for i, k in enumerate(self.params):
+            for i, k in enumerate(self.sampled_params):
                 # Fancy indexing yields a contiguous 1D array for fast HDF5 writes
                 file.create_dataset(k, data=self.param_vectors[valid_idx, i])
 

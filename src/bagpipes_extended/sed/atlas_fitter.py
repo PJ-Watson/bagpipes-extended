@@ -8,11 +8,10 @@ clarity, and any use of this module should cite
 """
 
 import atexit
-import contextlib
 import multiprocessing
-import os
 import zlib
 from copy import deepcopy
+from dataclasses import dataclass
 from itertools import repeat
 from multiprocessing import cpu_count, shared_memory
 from multiprocessing.managers import SharedMemoryManager
@@ -28,6 +27,9 @@ from astropy.table import Table
 from bagpipes import filters
 from bagpipes.utils import parse_fit_instructions
 from numpy.typing import ArrayLike, DTypeLike, NDArray
+from scipy.special import erf, erfcx
+from scipy.stats import expon
+from scipy.stats import t as student_t
 from tqdm import tqdm
 
 from bagpipes_extended.c_utils import calc_scaling_and_chisq
@@ -36,6 +38,7 @@ from bagpipes_extended.sed import (
     _SFH_DERIVED_SET,
     _SFH_DERIVED_VARS,
     _VALID_PHOT_UNITS,
+    _process_fit_instructions,
 )
 from bagpipes_extended.sed.specgen import (
     BagpipesSpecGenerator,
@@ -46,14 +49,7 @@ from bagpipes_extended.sed.specgen import (
 __all__ = ["AtlasFitter"]
 
 
-default_min_errs = {
-    "continuity:massformed": 0.01,
-    "continuity:metallicity": 0.01,
-    "continuity:dsfr": 0.01,
-}
-
-
-# Worker-process globals initialized by init_worker()
+# Worker-process globals initialised by init_worker()
 shm_param_samples = None
 shared_param_samples: NDArray[np.float64] | None = None
 shm_model_atlas = None
@@ -65,23 +61,55 @@ _worker_cfg: dict = {}
 _threadpool_limiter = None
 
 
-@contextlib.contextmanager
-def temp_chdir(path: PathLike) -> None:
+@dataclass(frozen=True)
+class _AtlasConfig:
     """
-    Temporarily change directory using a context manager.
+    Immutable atlas metadata shared across `fit_single` and `fit_object`.
 
     Parameters
     ----------
-    path : os.PathLike
-        The target directory.
+    params : tuple of str
+        Full ordered list of free parameter names matching `bagpipes`.
+    sampled_params : tuple of str
+        Names of parameters stored as rows in ``shared_param_samples``.
+    z_sampled_idx : int or None
+        Row index of ``"redshift"`` inside ``sampled_params``, or ``None``
+        if redshift is fixed.
+    massformed_idx : int or None
+        Column index of the factored ``massformed`` parameter in
+        ``params``, or ``None`` when ``scale_models=False``.
+    massformed_ref : float or None
+        Reference ``log10`` mass used during atlas generation when
+        ``scale_models=True``.
+    massformed_limits : tuple of float or None
+        Prior bounds ``(lo, hi)`` on the factored ``massformed`` parameter.
+    massformed_pdf : str
+        Prior PDF name for the factored ``massformed`` parameter.
+    massformed_hyper_params : dict
+        Prior hyperparameters for the factored ``massformed`` parameter.
+    scale_models : bool
+        If ``True``, analytically scale and Laplace-marginalise over the
+        single factored ``massformed`` parameter. If ``False``, evaluate
+        unscaled chi-squared values.
+    physical_fraction : float
+        Fraction of prior-drawn models retained after filtering unphysical
+        SFHs (used to correct the Monte Carlo marginal log-evidence).
+    atlas_phot_units : str
+        Photometry units stored in ``model_atlas`` (``"ergscma"`` or
+        ``"mujy"``).
     """
-    _oldCWD = os.getcwd()
-    os.chdir(os.path.abspath(path))
 
-    try:
-        yield
-    finally:
-        os.chdir(_oldCWD)
+    params: tuple[str, ...]
+    sampled_params: tuple[str, ...]
+    z_sampled_idx: int | None = None
+    massformed_idx: int | None = None
+    massformed_ref: float | None = None
+    massformed_limits: tuple[float, float] | None = None
+    massformed_pdf: str = "uniform"
+    massformed_hyper_params: dict | None = None
+    scale_models: bool = False
+    physical_fraction: float = 1.0
+    atlas_phot_units: str = "ergscma"
 
 
 class _FastPhotGalaxy:
@@ -205,6 +233,308 @@ def _load_fast_phot_galaxy(
     return _FastPhotGalaxy(ID=ID, photometry=photometry, out_units=out_units)
 
 
+_LN10 = float(np.log(10.0))
+_SQRT2 = float(np.sqrt(2.0))
+_SQRT_PI_OVER_2 = float(np.sqrt(0.5 * np.pi))
+_SQRT_2_PI = float(np.sqrt(2.0 * np.pi))
+
+
+def _log_prior_pdf(
+    x: NDArray[np.floating],
+    pdf_name: str,
+    limits: tuple[float, float],
+    hyper_params: dict | None = None,
+) -> NDArray[np.float64]:
+    """
+    Evaluate the normalised log-prior probability density as in `bagpipes`.
+
+    Parameters
+    ----------
+    x : ndarray of float
+        Parameter values at which to evaluate the log-prior density.
+    pdf_name : str
+        Prior distribution name as used in `bagpipes.fitting.prior`.
+    limits : tuple of float
+        Lower and upper truncation bounds ``(lo, hi)``.
+    hyper_params : dict, optional
+        Prior distribution hyperparameters. By default ``None``.
+
+    Returns
+    -------
+    ndarray of float64
+        Normalised log-prior densities with the same shape as ``x``.
+        Values outside ``[lo, hi]`` are assigned ``-np.inf``.
+    """
+    lo, hi = float(limits[0]), float(limits[1])
+    x_arr = np.asarray(x, dtype=np.float64)
+    out = np.full(x_arr.shape, -np.inf, dtype=np.float64)
+    if hi <= lo:
+        return out
+
+    in_bounds = (x_arr >= lo) & (x_arr <= hi)
+    if not np.any(in_bounds):
+        return out
+
+    xv = x_arr[in_bounds]
+    hp = hyper_params or {}
+    name = pdf_name.lower()
+
+    if name == "uniform":
+        val = np.full(xv.shape, -np.log(hi - lo), dtype=np.float64)
+    elif name == "gaussian":
+        mu = float(hp["mu"])
+        sigma = float(hp["sigma"])
+        z_norm = 0.5 * (
+            erf((hi - mu) / (_SQRT2 * sigma)) - erf((lo - mu) / (_SQRT2 * sigma))
+        )
+        if z_norm <= 0.0:
+            val = np.full(xv.shape, -np.inf, dtype=np.float64)
+        else:
+            val = -0.5 * ((xv - mu) / sigma) ** 2 - np.log(sigma * _SQRT_2_PI * z_norm)
+    elif name in ("log_10", "log_e"):
+        val = -np.log(xv) - np.log(np.log(hi / lo))
+    elif name == "pow_10":
+        val = xv * _LN10 + np.log(_LN10) - np.log(10.0**hi - 10.0**lo)
+    elif name == "recip":
+        val = -2.0 * np.log(xv) - np.log(1.0 / lo - 1.0 / hi)
+    elif name == "recipsq":
+        val = np.log(2.0) - 3.0 * np.log(xv) - np.log(1.0 / (lo * lo) - 1.0 / (hi * hi))
+    elif name == "exponential":
+        scale = float(hp["scale"])
+        z_norm = expon.cdf(hi, scale=scale) - expon.cdf(lo, scale=scale)
+        val = expon.logpdf(xv, scale=scale) - np.log(z_norm)
+    elif name == "student_t":
+        df = float(hp.get("df", 2.0))
+        loc = float(hp.get("loc", 0.0))
+        scale = float(hp.get("scale", 0.3))
+        z_norm = student_t.cdf(hi, df=df, loc=loc, scale=scale) - student_t.cdf(
+            lo, df=df, loc=loc, scale=scale
+        )
+        val = student_t.logpdf(xv, df=df, loc=loc, scale=scale) - np.log(z_norm)
+    else:
+        raise ValueError(f"Unsupported prior pdf {pdf_name!r}.")
+
+    out[in_bounds] = val
+    return out
+
+
+def _trunc_gauss_rel_integral(
+    a_star: NDArray[np.float64],
+    a_lo: NDArray[np.float64],
+    a_hi: NDArray[np.float64],
+    sigma_a: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """
+    Compute the truncated-Gaussian integral relative to its clamped peak.
+
+    Evaluates ``exp(0.5 * ((a_c - a_star) / sigma_a)**2) *
+    integral_{a_lo}^{a_hi} exp(-0.5 * ((a - a_star) / sigma_a)**2) da``
+    where ``a_c = clip(a_star, a_lo, a_hi)``, avoiding overflow and
+    cancellation across interior and far-tail regimes.
+
+    Parameters
+    ----------
+    a_star : ndarray of float64, shape (n,)
+        Unconstrained optimal scaling factors.
+    a_lo : ndarray of float64, shape (n,)
+        Lower allowed scaling bounds.
+    a_hi : ndarray of float64, shape (n,)
+        Upper allowed scaling bounds.
+    sigma_a : ndarray of float64, shape (n,)
+        Standard deviation of the Gaussian likelihood in scaling space
+        (``1 / sqrt(denom)``).
+
+    Returns
+    -------
+    ndarray of float64, shape (n,)
+        Stabilised integral values.
+    """
+    inv_sqrt2_sig = 1.0 / (_SQRT2 * sigma_a)
+    u_lo = (a_lo - a_star) * inv_sqrt2_sig
+    u_hi = (a_hi - a_star) * inv_sqrt2_sig
+    pref = _SQRT_PI_OVER_2 * sigma_a
+
+    out = np.zeros(a_star.shape, dtype=np.float64)
+
+    interior = (u_lo <= 0.0) & (u_hi >= 0.0)
+    if np.any(interior):
+        out[interior] = pref[interior] * (erf(u_hi[interior]) - erf(u_lo[interior]))
+
+    right = u_lo > 0.0
+    if np.any(right):
+        ul = u_lo[right]
+        uh = u_hi[right]
+        diff_sq = np.minimum(0.0, ul * ul - uh * uh)
+        out[right] = pref[right] * (erfcx(ul) - np.exp(diff_sq) * erfcx(uh))
+
+    left = u_hi < 0.0
+    if np.any(left):
+        vl = -u_hi[left]
+        vh = -u_lo[left]
+        diff_sq = np.minimum(0.0, vl * vl - vh * vh)
+        out[left] = pref[left] * (erfcx(vl) - np.exp(diff_sq) * erfcx(vh))
+
+    return out
+
+
+def _sample_conditional_log_scaling(
+    rng: np.random.Generator,
+    a_star: NDArray[np.float64],
+    denom: NDArray[np.float64],
+    m_ref: float,
+    dm_lo: float,
+    dm_hi: float,
+    pdf: str,
+    limits: tuple[float, float],
+    hyper_params: dict | None,
+    n_grid: int = 65,
+) -> NDArray[np.float64]:
+    """
+    Draw exact 1D conditional ``log10`` scaling samples for some templates.
+
+    Evaluates
+    ``log p(dm) = log pi(m_ref + dm) - 0.5 * D * (10**dm - a_star)**2``
+    on a local vectorised grid clipped to ``[dm_lo, dm_hi]`` and samples
+    via inverse-CDF interpolation.
+
+    Parameters
+    ----------
+    rng : numpy.random.Generator
+        Random number generator used to draw uniform quantiles.
+    a_star : ndarray of float64, shape (n,)
+        Unconstrained optimal scaling factors for each selected template.
+    denom : ndarray of float64, shape (n,)
+        Weighted model norms ``sum_j m_ij**2 / sigma_j**2``.
+    m_ref : float
+        Reference ``log10`` mass used when generating the atlas.
+    dm_lo : float
+        Lower allowed ``log10`` scaling shift (``limits[0] - m_ref``).
+    dm_hi : float
+        Upper allowed ``log10`` scaling shift (``limits[1] - m_ref``).
+    pdf : str
+        Prior PDF name for ``massformed``.
+    limits : tuple of float
+        Prior bounds ``(lo, hi)`` for ``massformed``.
+    hyper_params : dict or None
+        Prior hyperparameter dict for ``massformed``.
+    n_grid : int, optional
+        Number of grid points per template for numerical inverse-CDF
+        sampling. By default 65.
+
+    Returns
+    -------
+    ndarray of float64, shape (n,)
+        Sampled ``log10`` scaling shifts lying within ``[dm_lo, dm_hi]``.
+    """
+    dm_c = np.clip(np.log10(a_star), dm_lo, dm_hi)
+    if dm_hi <= dm_lo:
+        return dm_c
+
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        sigma_m = 1.0 / (np.power(10.0, dm_c) * _LN10 * np.sqrt(denom))
+    half_width = np.where(np.isfinite(sigma_m), 6.0 * sigma_m, dm_hi - dm_lo)
+    g_lo = np.maximum(dm_lo, dm_c - half_width)
+    g_hi = np.minimum(dm_hi, dm_c + half_width)
+
+    t_frac = np.linspace(0.0, 1.0, n_grid, dtype=np.float64)[np.newaxis, :]
+    grid = g_lo[:, np.newaxis] + (g_hi - g_lo)[:, np.newaxis] * t_frac
+
+    a_grid = np.power(10.0, grid)
+    log_p = -0.5 * denom[:, np.newaxis] * (a_grid - a_star[:, np.newaxis]) ** 2
+    log_p += _log_prior_pdf(m_ref + grid, pdf, limits, hyper_params)
+
+    row_max = np.max(log_p, axis=1, keepdims=True)
+    finite_max = np.isfinite(row_max[:, 0])
+    if not np.any(finite_max):
+        return dm_c
+
+    p = np.zeros_like(log_p)
+    p[finite_max] = np.exp(log_p[finite_max] - row_max[finite_max])
+    areas = 0.5 * (p[:, :-1] + p[:, 1:]) * np.diff(grid, axis=1)
+    cdf = np.empty_like(grid)
+    cdf[:, 0] = 0.0
+    np.cumsum(areas, axis=1, out=cdf[:, 1:])
+
+    totals = cdf[:, -1]
+    u = rng.random(a_star.shape[0])
+    sampled = dm_c.copy()
+    for r in np.flatnonzero(totals > 0.0):
+        sampled[r] = np.interp(u[r], cdf[r] / totals[r], grid[r])
+
+    return np.clip(sampled, dm_lo, dm_hi)
+
+
+def _compute_evidence_and_weights(
+    log_w: NDArray[np.float64],
+    k_phot: float,
+    chisq_min: float,
+    n_slice: int,
+    physical_fraction: float,
+) -> tuple[NDArray[np.bool_], NDArray[np.float64], float, float, float, float]:
+    """
+    Compute stabilised importance weights, ``n_eff``, and log-evidence.
+
+    Parameters
+    ----------
+    log_w : ndarray of float64
+        Unnormalised log-weights relative to ``k_phot - 0.5 * chisq_min``.
+    k_phot : float
+        Gaussian likelihood normalization constant.
+    chisq_min : float
+        Minimum chi-squared value across valid models.
+    n_slice : int
+        Total number of physical models in the evaluated atlas slice.
+    physical_fraction : float
+        Fraction of prior-drawn models retained after unphysical filtering.
+
+    Returns
+    -------
+    fin_mask : ndarray of bool
+        Mask identifying entries of ``log_w`` with finite weights.
+    unnorm_weights : ndarray of float64
+        Stabilised non-negative weights for entries where ``fin_mask`` is
+        ``True``.
+    weight_sum : float
+        Sum of ``unnorm_weights``.
+    n_eff : float
+        Kish effective sample size.
+    lnz : float
+        Estimated marginal log-evidence.
+    lnz_err : float
+        Approximate Monte Carlo standard error on ``lnz`` (or ``np.nan``).
+    """
+    fin_mask = np.isfinite(log_w)
+    if not np.any(fin_mask) or n_slice <= 0:
+        return fin_mask, np.empty(0, dtype=np.float64), 0.0, 0.0, np.nan, np.nan
+
+    log_w_fin = log_w[fin_mask]
+    max_log_w = float(np.max(log_w_fin))
+    unnorm_weights = np.exp(log_w_fin - max_log_w)
+    weight_sum = float(np.sum(unnorm_weights))
+    if weight_sum <= 0.0:
+        return fin_mask, unnorm_weights, 0.0, 0.0, np.nan, np.nan
+
+    w_sq_sum = float(np.sum(unnorm_weights * unnorm_weights))
+    n_eff = (weight_sum * weight_sum) / w_sq_sum if w_sq_sum > 0.0 else 0.0
+    log_phys_frac = (
+        float(np.log(physical_fraction)) if physical_fraction > 0.0 else -np.inf
+    )
+    lnz = (
+        k_phot
+        - 0.5 * chisq_min
+        + max_log_w
+        + float(np.log(weight_sum))
+        - float(np.log(n_slice))
+        + log_phys_frac
+    )
+    lnz_err = (
+        float(np.sqrt(max(0.0, 1.0 / n_eff - 1.0 / float(n_slice))))
+        if n_eff > 1.0
+        else np.nan
+    )
+    return fin_mask, unnorm_weights, weight_sum, n_eff, lnz, lnz_err
+
+
 def _derive_object_seed(base_seed: int | None, ID: str) -> int | None:
     """
     Deterministically combine a base RNG seed with an object ID.
@@ -216,7 +546,7 @@ def _derive_object_seed(base_seed: int | None, ID: str) -> int | None:
         ``None``.
     ID : str
         The unique identifier for the object. Integer-convertible strings
-        are added directly; arbitrary strings are hashed via CRC32.
+        are added directly, arbitrary strings are hashed via CRC32.
 
     Returns
     -------
@@ -259,9 +589,9 @@ def _compute_posterior_derived(
         dictionary.
     photometry : ndarray of float, shape (n_bands, 3), optional
         The observed photometry array with columns of effective wavelength,
-        flux, and flux error in erg/s/cm^2/A. Required if ``full_catalogue``
-        is ``True`` and ``precomputed_chisq`` is ``None``. By default
-        ``None``.
+        flux, and flux error in erg/s/cm^2/A. Required if
+        ``full_catalogue`` is ``True`` and ``precomputed_chisq`` is
+        ``None``. By default ``None``.
     full_catalogue : bool, optional
         If ``True``, also evaluate rest-frame UVJ colours and photometric
         :math:`{\\chi^2}` values. By default ``False``.
@@ -274,8 +604,9 @@ def _compute_posterior_derived(
     -------
     dict of {str: ndarray of float, shape (n_posterior,)}
         A dictionary mapping each requested variable name in ``vars`` (plus
-        ``"chisq_phot"`` when ``full_catalogue`` is ``True`` and ``photometry``
-        is provided) to its 1D array of posterior sample values.
+        ``"chisq_phot"`` when ``full_catalogue`` is ``True`` and
+        ``photometry`` is provided) to its 1D array of posterior sample
+        values.
     """
 
     param_to_idx = {name: i for i, name in enumerate(params)}
@@ -380,8 +711,8 @@ def init_worker(
     Initialise global objects within an isolated worker process.
 
     Attaches the worker to existing shared memory blocks and caches static
-    catalogue-level configuration so per-object IPC only transmits lightweight
-    object identifiers and redshifts.
+    catalogue-level configuration so per-object IPC only transmits
+    lightweight object identifiers and redshifts.
 
     Parameters
     ----------
@@ -429,13 +760,17 @@ def init_worker(
         _threadpool_limiter = None
 
     global shm_param_samples, shared_param_samples
-    shm_param_samples = shared_memory.SharedMemory(
-        name=shared_param_samples_name, create=False
-    )
-    atexit.register(shm_param_samples.close)
-    shared_param_samples = np.ndarray(
-        shared_param_samples_shape, dtype=float, buffer=shm_param_samples.buf
-    )
+    if shared_param_samples_name is not None:
+        shm_param_samples = shared_memory.SharedMemory(
+            name=shared_param_samples_name, create=False
+        )
+        atexit.register(shm_param_samples.close)
+        shared_param_samples = np.ndarray(
+            shared_param_samples_shape, dtype=float, buffer=shm_param_samples.buf
+        )
+    else:
+        shm_param_samples = None
+        shared_param_samples = np.empty(shared_param_samples_shape, dtype=float)
 
     global shm_model_atlas, shared_model_atlas
     shm_model_atlas = shared_memory.SharedMemory(
@@ -472,26 +807,29 @@ def init_worker(
 
 def fit_single(
     galaxy: bagpipes.galaxy | _FastPhotGalaxy,
+    atlas_cfg: _AtlasConfig,
     z_range: ArrayLike | None = None,
     n_posterior: int = 500,
     rng_seed: int | None = None,
-    params: list[str] | None = None,
-    z_param_idx: int | None = None,
-    massformed_idxs: tuple[int, ...] | None = None,
     model_atlas: NDArray[np.floating] | None = None,
     param_samples: NDArray[np.floating] | None = None,
     derived_atlas: NDArray[np.floating] | None = None,
     return_derived: bool = False,
-    atlas_phot_units: str | None = None,
 ) -> dict | tuple[dict, dict[str, NDArray[np.float64]] | None]:
     """
     Fit a single `bagpipes.galaxy` (or `_FastPhotGalaxy`) object.
+
+    Uses either analytical bounded Laplace marginalization over a single
+    factored ``massformed`` parameter (``atlas_cfg.scale_models=True``) or
+    unscaled Monte Carlo evaluation (``atlas_cfg.scale_models=False``).
 
     Parameters
     ----------
     galaxy : `bagpipes.galaxy` or `_FastPhotGalaxy`
         A galaxy object containing the photometric data to be fitted.
         Note that fitting spectroscopic data is currently not supported.
+    atlas_cfg : `_AtlasConfig`
+        Immutable metadata describing the loaded model atlas and priors.
     z_range : array_like of float, shape (2,), optional
         The redshift range of the galaxy to be fitted. By default
         ``None``, meaning the entire atlas will be used.
@@ -500,19 +838,11 @@ def fit_single(
         posterior once fitting is complete. By default 500.
     rng_seed : int, optional
         The seed for the RNG generator. By default ``None``.
-    params : list of str, optional
-        A list of the parameter names used in the fit. By default ``None``.
-    z_param_idx : int, optional
-        Precomputed index of ``"redshift"`` in ``params`` (or ``None`` if
-        redshift is fixed). By default ``None``.
-    massformed_idxs : tuple of int, optional
-        Precomputed indices of ``"massformed"`` parameters in ``params``.
-        By default ``None``.
     model_atlas : ndarray of float, shape (n_samples, n_bands), optional
         Model photometry grid. If ``None`` (default), the worker global
         ``shared_model_atlas`` is used.
-    param_samples : ndarray of float, shape (ndim, n_samples), optional
-        Parameter grid. If ``None`` (default), the worker global
+    param_samples : ndarray of float, shape (n_sampled, n_samples), optional
+        Sampled parameter grid. If ``None`` (default), the worker global
         ``shared_param_samples`` is used.
     derived_atlas : ndarray of float, shape (n_samples, 8), optional
         Precomputed SFH derived quantities. If ``None`` (default), the
@@ -521,11 +851,6 @@ def fit_single(
         If ``True``, return ``(results, derived_samples)`` where
         ``derived_samples`` is a dict of scaled SFH derived quantities (or
         ``None`` if ``derived_atlas`` is unavailable). By default ``False``.
-    atlas_phot_units : str, optional
-        Photometry units of ``model_atlas`` (``"ergscma"`` or ``"mujy"``).
-        If provided and ``galaxy`` defines ``out_units``, verify that
-        ``galaxy.out_units`` matches ``atlas_phot_units`` before computing
-        likelihoods. By default ``None`` (no unit check is performed).
 
     Returns
     -------
@@ -541,9 +866,9 @@ def fit_single(
     ------
     ValueError
         If ``galaxy`` does not contain photometric data, if photometry
-        units do not match ``atlas_phot_units``, if ``z_range`` is not
-        covered by the model atlas, or if no atlas samples fall within
-        ``z_range``.
+        units do not match ``atlas_cfg.atlas_phot_units``, if ``z_range``
+        is not covered by the model atlas, or if no atlas samples fall
+        within ``z_range``.
     """
     rng = np.random.default_rng(seed=rng_seed)
 
@@ -554,33 +879,26 @@ def fit_single(
     if derived_atlas is None:
         derived_atlas = shared_derived_atlas
 
-    if z_param_idx is None and params is not None and "redshift" in params:
-        z_param_idx = params.index("redshift")
-    if massformed_idxs is None and params is not None:
-        massformed_idxs = tuple(
-            i for i, name in enumerate(params) if "massformed" in name
+    if hasattr(galaxy, "out_units") and galaxy.out_units != atlas_cfg.atlas_phot_units:
+        raise ValueError(
+            f"Photometry unit mismatch: galaxy photometry is in "
+            f"{galaxy.out_units!r}, but model atlas is in "
+            f"{atlas_cfg.atlas_phot_units!r}."
         )
 
-    if atlas_phot_units is not None and hasattr(galaxy, "out_units"):
-        if galaxy.out_units != atlas_phot_units:
-            raise ValueError(
-                f"Photometry unit mismatch: galaxy photometry is in "
-                f"{galaxy.out_units!r}, but model atlas is in {atlas_phot_units!r}."
-            )
-
-    if galaxy.photometry_exists:
-        sigma_sq_phot = np.asarray(galaxy.photometry[:, 2], dtype=np.float64) ** 2
-        K_phot = -0.5 * np.sum(np.log(2.0 * np.pi * sigma_sq_phot))
-        inv_sigma_sq_phot = 1.0 / sigma_sq_phot
-    else:
+    if not galaxy.photometry_exists:
         raise ValueError("Photometric data is required for AtlasFitter.")
 
-    if z_range is None or z_param_idx is None:
+    sigma_sq_phot = np.asarray(galaxy.photometry[:, 2], dtype=np.float64) ** 2
+    K_phot = -0.5 * np.sum(np.log(2.0 * np.pi * sigma_sq_phot))
+    inv_sigma_sq_phot = 1.0 / sigma_sq_phot
+
+    if z_range is None or atlas_cfg.z_sampled_idx is None:
         atlas_slice = model_atlas
         param2d = param_samples
         derived_slice = derived_atlas
     else:
-        z_col = param_samples[z_param_idx]
+        z_col = param_samples[atlas_cfg.z_sampled_idx]
         z_lo = int(np.searchsorted(z_col, z_range[0], side="left"))
         z_hi = int(np.searchsorted(z_col, z_range[1], side="right"))
         if z_lo == z_col.size or z_hi == 0:
@@ -594,25 +912,83 @@ def fit_single(
 
     obs_flux = np.ascontiguousarray(galaxy.photometry[:, 1], dtype=np.float64)
     obs_inv_var = np.ascontiguousarray(inv_sigma_sq_phot, dtype=np.float64)
-    scaling, chisq_arr = calc_scaling_and_chisq(atlas_slice, obs_flux, obs_inv_var)
+    n_slice = int(atlas_slice.shape[0])
+    n_params = len(atlas_cfg.params)
 
-    pos_mask = (scaling > 0.0) & np.isfinite(scaling) & np.isfinite(chisq_arr)
-    chisq_min = float(np.min(chisq_arr, where=pos_mask, initial=np.inf))
+    lnz = np.nan
+    lnz_err = np.nan
+    n_eff = 0.0
+    weight_sum = 0.0
+    valid_idx = np.empty(0, dtype=np.intp)
+    unnorm_weights = np.empty(0, dtype=np.float64)
 
-    n_params = param2d.shape[0]
-    if np.isfinite(chisq_min):
-        lnz = K_phot - 0.5 * chisq_min
-        shift_chisq = chisq_arr - chisq_min
-        # Anything above delta chi2 > 700 underflows to 0 even in float64
-        valid_idx = np.flatnonzero(pos_mask & (shift_chisq < 700.0))
-        unnorm_weights = np.exp(-0.5 * shift_chisq[valid_idx])
-        weight_sum = float(np.sum(unnorm_weights))
+    if atlas_cfg.scale_models:
+        m_ref = float(atlas_cfg.massformed_ref)
+        m_lim = atlas_cfg.massformed_limits
+        dm_lo = float(m_lim[0]) - m_ref
+        dm_hi = float(m_lim[1]) - m_ref
+        a_lo = 10.0**dm_lo
+        a_hi = 10.0**dm_hi
+
+        a_star, chisq_eff, denom = calc_scaling_and_chisq(
+            atlas_slice, obs_flux, obs_inv_var, scale_models=True, a_lo=a_lo, a_hi=a_hi
+        )
+        pos_mask = (
+            (a_star > 0.0)
+            & np.isfinite(a_star)
+            & np.isfinite(chisq_eff)
+            & (denom > 0.0)
+        )
+        chisq_min = float(np.min(chisq_eff, where=pos_mask, initial=np.inf))
+
+        if np.isfinite(chisq_min) and n_slice > 0:
+            valid_idx = np.flatnonzero(pos_mask & ((chisq_eff - chisq_min) < 700.0))
+            if valid_idx.size > 0:
+                a_s_v = a_star[valid_idx]
+                a_c_v = np.clip(a_s_v, a_lo, a_hi)
+                sig_a_v = 1.0 / np.sqrt(denom[valid_idx])
+
+                j_rel = _trunc_gauss_rel_integral(
+                    a_s_v,
+                    np.full(valid_idx.size, a_lo, dtype=np.float64),
+                    np.full(valid_idx.size, a_hi, dtype=np.float64),
+                    sig_a_v,
+                )
+                log_pi = _log_prior_pdf(
+                    m_ref + np.log10(a_c_v),
+                    atlas_cfg.massformed_pdf,
+                    m_lim,
+                    atlas_cfg.massformed_hyper_params,
+                )
+                with np.errstate(divide="ignore"):
+                    log_laplace = log_pi + np.log(j_rel) - np.log(a_c_v * _LN10)
+                log_w = -0.5 * (chisq_eff[valid_idx] - chisq_min) + log_laplace
+                fin_mask, unnorm_weights, weight_sum, n_eff, lnz, lnz_err = (
+                    _compute_evidence_and_weights(
+                        log_w, K_phot, chisq_min, n_slice, atlas_cfg.physical_fraction
+                    )
+                )
+                valid_idx = valid_idx[fin_mask]
+        else:
+            finite_chisq = np.isfinite(chisq_eff)
+            fallback_min = float(np.min(chisq_eff, where=finite_chisq, initial=np.inf))
+            lnz = K_phot - 0.5 * fallback_min if np.isfinite(fallback_min) else np.nan
     else:
-        finite_chisq = np.isfinite(chisq_arr)
-        fallback_min = float(np.min(chisq_arr, where=finite_chisq, initial=np.inf))
-        lnz = K_phot - 0.5 * fallback_min if np.isfinite(fallback_min) else np.nan
-        valid_idx = np.empty(0, dtype=np.intp)
-        weight_sum = 0.0
+        _, chisq_eff, _ = calc_scaling_and_chisq(
+            atlas_slice, obs_flux, obs_inv_var, scale_models=False
+        )
+        valid_mask = np.isfinite(chisq_eff)
+        chisq_min = float(np.min(chisq_eff, where=valid_mask, initial=np.inf))
+        if np.isfinite(chisq_min) and n_slice > 0:
+            shift_chisq = chisq_eff - chisq_min
+            valid_idx = np.flatnonzero(valid_mask & (shift_chisq < 700.0))
+            log_w = -0.5 * shift_chisq[valid_idx]
+            fin_mask, unnorm_weights, weight_sum, n_eff, lnz, lnz_err = (
+                _compute_evidence_and_weights(
+                    log_w, K_phot, chisq_min, n_slice, atlas_cfg.physical_fraction
+                )
+            )
+            valid_idx = valid_idx[fin_mask]
 
     derived_samples: dict[str, NDArray[np.float64]] | None = None
 
@@ -620,23 +996,49 @@ def fit_single(
         p = unnorm_weights / weight_sum
         chosen_idx = rng.choice(valid_idx, size=n_posterior, p=p)
 
-        # Slice ONLY the n_posterior models instead of the entire atlas
-        samples_params = param2d[:, chosen_idx].T.copy()  # (n_posterior, n_params)
-        chosen_scaling = scaling[chosen_idx]
-        log_scaling = np.log10(chosen_scaling)
+        if atlas_cfg.scale_models:
+            mf_idx = atlas_cfg.massformed_idx
+            sampled_idxs = [i for i in range(n_params) if i != mf_idx]
+            a_star_c = a_star[chosen_idx]
+            denom_c = denom[chosen_idx]
+            log_scaling = _sample_conditional_log_scaling(
+                rng,
+                a_star_c,
+                denom_c,
+                m_ref,
+                dm_lo,
+                dm_hi,
+                atlas_cfg.massformed_pdf,
+                m_lim,
+                atlas_cfg.massformed_hyper_params,
+            )
+            chosen_scaling = np.power(10.0, log_scaling)
 
-        for i in massformed_idxs or ():
-            # Log of the scaling factor since massformed is already log10
-            samples_params[:, i] += log_scaling
+            samples_params = np.empty((n_posterior, n_params), dtype=np.float64)
+            samples_params[:, mf_idx] = m_ref + log_scaling
+            if sampled_idxs:
+                samples_params[:, sampled_idxs] = param2d[:, chosen_idx].T
 
-        samples_lnlike = K_phot - 0.5 * chisq_arr[chosen_idx]
-        samples_chisq = chisq_arr[chosen_idx]
+            a_c_c = np.clip(a_star_c, a_lo, a_hi)
+            samples_chisq = np.maximum(
+                chisq_eff[chosen_idx]
+                + denom_c
+                * ((chosen_scaling - a_star_c) ** 2 - (a_c_c - a_star_c) ** 2),
+                0.0,
+            )
+        else:
+            chosen_scaling = None
+            log_scaling = None
+            samples_params = param2d[:, chosen_idx].T.copy()
+            samples_chisq = chisq_eff[chosen_idx]
+
+        samples_lnlike = K_phot - 0.5 * samples_chisq
 
         if return_derived and derived_slice is not None:
             # Uniform SFH scaling shifts stellar/formed mass by +log10(S) and
             # scales SFR by *S; ssfr, nsfr, age, tform, tquench are invariant.
             d_sub = derived_slice[chosen_idx].copy()
-            if massformed_idxs:
+            if atlas_cfg.scale_models:
                 d_sub[:, _DERIVED_VAR_TO_IDX["stellar_mass"]] += log_scaling
                 d_sub[:, _DERIVED_VAR_TO_IDX["formed_mass"]] += log_scaling
                 d_sub[:, _DERIVED_VAR_TO_IDX["sfr"]] *= chosen_scaling
@@ -658,7 +1060,8 @@ def fit_single(
         "lnlike": samples_lnlike,
         "chisq_phot": samples_chisq,
         "lnz": lnz,
-        "lnz_err": np.nan,
+        "lnz_err": lnz_err,
+        "n_eff": n_eff,
         "median": np.append(
             np.median(samples_params, axis=0), np.median(samples_lnlike)
         ),
@@ -672,6 +1075,7 @@ def fit_single(
 
 def fit_object(
     ID: str,
+    atlas_cfg: _AtlasConfig,
     filt_list: ArrayLike | None = None,
     z: float | None = None,
     load_data: Callable | None = None,
@@ -688,19 +1092,15 @@ def fit_object(
     full_catalogue: bool = False,
     vars: list[str] | None = None,
     rng_seed: int | None = None,
-    params: list[str] | None = None,
     vary_filt_list: bool = False,
     *,
     fit_instructions_str: str | None = None,
     eff_wavs: NDArray[np.floating] | None = None,
-    z_param_idx: int | None = None,
-    massformed_idxs: tuple[int, ...] | None = None,
     model_atlas: NDArray[np.floating] | None = None,
     param_samples: NDArray[np.floating] | None = None,
     derived_atlas: NDArray[np.floating] | None = None,
     spec_gen: BagpipesSpecGenerator | None = None,
     phot_units: str = "mujy",
-    atlas_phot_units: str = "ergscma",
 ) -> dict:
     """
     Fit a single object from the catalogue.
@@ -712,125 +1112,88 @@ def fit_object(
     ----------
     ID : str
         The unique identifier for the galaxy in the catalogue.
+    atlas_cfg : `_AtlasConfig`
+        Immutable metadata describing the loaded model atlas and priors.
     filt_list : array_like of str, optional
-        A list of paths to filter curve files, which should contain a
-        column of wavelengths in Angstroms followed by a column of
-        transmitted fraction values. Only needed for photometric data.
-        By default ``None``.
+        A list of paths to filter curve files. Only needed for photometric
+        data. By default ``None``.
     z : float, optional
         The central redshift of the object. If ``None`` (default), the
         entire model atlas will be used for the fit.
     load_data : callable, optional
-        A function which takes ``ID`` as an argument and returns the model
-        spectrum and photometry. Spectrum should come first and be an
-        array with a column of wavelengths in Angstroms, a column of
-        fluxes in erg/s/cm^2/A and a column of flux errors in the same
-        units. Photometry should come second and be an array with a
-        column of fluxes in ``phot_units`` (microjanskys by default) and
-        a column of flux errors in the same units. By default ``None``.
+        A function taking ``ID`` and returning spectrum and/or photometry.
+        Photometry fluxes and errors must be in ``phot_units``
+        (microjanskys by default). By default ``None``.
     posterior_parent_path : Path, optional
         The output directory for the posterior ``*.h5`` files. By default
         ``None``.
     out_path : PathLike, optional
-        The location to which all output files will be saved. This will be
-        created if it does not already exist. By default ``None``.
+        The location to which all output files will be saved. By default
+        ``None``.
     spectrum_exists : bool, optional
-        If the objects do not have spectroscopic data, set this to
-        ``False``. In this case, ``load_data()`` should only return
-        photometry. By default ``False``.
+        Whether spectroscopic data is returned by ``load_data``. By default
+        ``False``.
     photometry_exists : bool, optional
-        If the objects do not have photometric data, set this to
-        ``False``. In this case, ``load_data()`` should only return a
-        spectrum. By default ``True``.
+        Whether photometric data is returned by ``load_data``. By default
+        ``True``.
     load_indices : callable or str, optional
-        Load spectral index information for the galaxy. This can
-        either be a function which takes the galaxy ``ID`` and returns
-        index values in the same order as they are defined in
-        ``index_list``, or the str ``"from_spectrum"``, in which case
-        the code will measure the indices from the observed spectrum
-        for the galaxy. By default ``None``.
+        Spectral index loader function or ``"from_spectrum"``. By default
+        ``None``.
     index_list : list of dict, optional
-        A list of dicts containing definitions for spectral indices.
-        By default ``None``.
+        Definitions for spectral indices. By default ``None``.
     redshift_range : float, optional
-        If this is set, the redshift for each object will be assigned
-        a uniform prior centred on ``z``, within the range
-        :math:`{\\pm 0.5\\times z_{\\rm{range}}}`. By default, this is
-        set to 0.01.
+        Full width of the uniform redshift window centred on ``z``. By
+        default ``0.01``.
     fit_instructions : dict, optional
-        A dictionary containing the details of the model, as well as any
-        constraints and priors on the parameters. By default ``None``.
+        Model specification dictionary. By default ``None``.
     run : str, optional
-        The subfolder into which outputs will be saved, useful e.g.
-        for fitting more than one model configuration to the same
-        data. Note that the posterior outputs are already saved into a
-        subfolder following the `bagpipes` convention of
-        ``{out_path} / pipes``. By default ``"."``.
+        Output subfolder name. By default ``"."``.
     n_posterior : int, optional
-        How many equally weighted samples should be generated from the
-        posterior once fitting is complete. By default 500.
+        Number of equally weighted posterior samples to generate. By
+        default ``500``.
     full_catalogue : bool, optional
-        This adds minimum :math:`{\\chi^2}` values and rest-frame UVJ
-        magnitudes to the output catalogue. However, as this requires
-        the model spectrum to be calculated, it can significantly
-        increase the time taken. By default ``False``.
+        If ``True``, compute minimum chi-squared values and rest-frame UVJ
+        colours. By default ``False``.
     vars : list of str, optional
-        A list of variables to be included in the output catalogue.
-        By default ``None``.
+        Catalogue variable names to summarise. By default ``None``.
     rng_seed : int, optional
-        The seed for the RNG generator. By default ``None``.
-    params : list of str, optional
-        A list of the parameter names used in the fit. By default ``None``.
+        Base RNG seed combined deterministically with ``ID``. By default
+        ``None``.
     vary_filt_list : bool, optional
-        If ``True``, each object has a different filter list. By default
+        If ``True``, each object uses a different filter list. By default
         ``False``.
     fit_instructions_str : str, optional
         Pre-formatted string representation of ``fit_instructions`` to
-        write to the output HDF5 posterior file. If ``None`` (default),
-        ``fit_instructions`` is stringified per object.
+        store in the HDF5 posterior file. By default ``None``.
     eff_wavs : ndarray of float, shape (n_bands,), optional
         Precomputed effective wavelengths of the photometric filters in
         Angstroms. By default ``None``.
-    z_param_idx : int, optional
-        Precomputed index of ``"redshift"`` in ``params`` (or ``None`` if
-        redshift is fixed). By default ``None``.
-    massformed_idxs : tuple of int, optional
-        Precomputed indices of ``"massformed"`` parameters in ``params``.
-        By default ``None``.
     model_atlas : ndarray of float, shape (n_samples, n_bands), optional
-        Model photometry grid passed to `fit_single`. If ``None``
-        (default), the worker global ``shared_model_atlas`` is used.
-    param_samples : ndarray of float, shape (ndim, n_samples), optional
-        Parameter grid of shape ``(ndim, n_samples)`` passed to
-        `fit_single`. If ``None`` (default), the worker global
-        ``shared_param_samples`` is used.
+        Model photometry grid passed to `fit_single`. By default ``None``.
+    param_samples : ndarray of float, shape (n_sampled, n_samples), optional
+        Sampled parameter grid passed to `fit_single`. By default ``None``.
     derived_atlas : ndarray of float, shape (n_samples, 8), optional
-        Optional precomputed SFH derived array of shape ``(n_samples, 8)``
-        passed to `fit_single`. If ``None`` (default), the worker global
-        ``shared_derived_atlas`` is used.
+        Precomputed SFH derived array passed to `fit_single`. By default
+        ``None``.
     spec_gen : `BagpipesSpecGenerator`, optional
-        Pre-initialised spectrum generator used when fallback SFH or full
-        SED evaluation is needed. If ``None`` (default), the worker global
-        ``worker_spec_gen`` is used or lazily created.
+        Pre-initialised spectrum generator used when fallback evaluation is
+        needed. By default ``None``.
     phot_units : str, optional
         Units of the observed photometry returned by ``load_data``
         (``"mujy"`` or ``"ergscma"``). By default ``"mujy"``.
-    atlas_phot_units : str, optional
-        Photometry units stored in ``model_atlas`` (``"ergscma"`` or
-        ``"mujy"``). Used as ``out_units`` when loading observed
-        photometry, as ``phot_units`` when constructing a fallback
-        `BagpipesSpecGenerator`, and verified for consistency in
-        `fit_single`. By default ``"ergscma"``.
 
     Returns
     -------
     dict
         The row data for the results table.
     """
+    atlas_phot_units = atlas_cfg.atlas_phot_units
+    params = list(atlas_cfg.params)
+
     galaxy = bagpipes.galaxy(
         ID,
         load_data,
-        filt_list=filt_list,  # if vary_filt_list else None,
+        filt_list=filt_list,
         spectrum_exists=spectrum_exists,
         photometry_exists=photometry_exists,
         load_indices=load_indices,
@@ -850,17 +1213,14 @@ def fit_object(
         )
         results, precomputed_derived = fit_single(
             galaxy,
-            z_range,
+            atlas_cfg=atlas_cfg,
+            z_range=z_range,
             n_posterior=n_posterior,
-            params=params,
             rng_seed=_derive_object_seed(rng_seed, ID),
-            z_param_idx=z_param_idx,
-            massformed_idxs=massformed_idxs,
             model_atlas=model_atlas,
             param_samples=param_samples,
             derived_atlas=derived_atlas,
             return_derived=True,
-            atlas_phot_units=atlas_phot_units,
         )
 
         if fit_instructions_str is None:
@@ -961,6 +1321,7 @@ def _fit_object_task(task: tuple) -> dict:
     cfg = _worker_cfg
     return fit_object(
         ID=ID,
+        atlas_cfg=cfg["atlas_cfg"],
         filt_list=filt_list if cfg["vary_filt_list"] else cfg["cat_filt_list"],
         z=z,
         load_data=cfg["load_data"],
@@ -977,14 +1338,10 @@ def _fit_object_task(task: tuple) -> dict:
         full_catalogue=cfg["full_catalogue"],
         vars=cfg["vars"],
         rng_seed=cfg["rng_seed"],
-        params=cfg["params"],
         vary_filt_list=cfg["vary_filt_list"],
         fit_instructions_str=cfg["fit_instructions_str"],
         eff_wavs=cfg["eff_wavs"],
-        z_param_idx=cfg["z_param_idx"],
-        massformed_idxs=cfg["massformed_idxs"],
         phot_units=cfg["phot_units"],
-        atlas_phot_units=cfg["atlas_phot_units"],
     )
 
 
@@ -1019,8 +1376,9 @@ class AtlasFitter:
         the in-memory ``model_atlas`` passed to ``calc_scaling_and_chisq``.
         The Cython kernels natively accept both ``float32`` and ``float64``
         model arrays while accumulating in ``float64``. By default
-        ``np.float64``. Pass ``None`` to keep on-disk ``float32``/``float64``
-        dtypes unchanged (other floating dtypes are upcast to ``np.float64``).
+        ``np.float64``. Pass ``None`` to keep on-disk
+        ``float32``/``float64`` dtypes unchanged (other floating dtypes are
+        upcast to ``np.float64``).
     """
 
     def __init__(
@@ -1056,6 +1414,8 @@ class AtlasFitter:
         self.n_posterior = 500
         self._atlas_dtype = atlas_dtype
         self.atlas_phot_units: str = "ergscma"
+        self.physical_fraction: float = 1.0
+        self._atlas_cfg: _AtlasConfig | None = None
 
         self.seed = seed
         self.rng = np.random.default_rng(seed=seed)
@@ -1155,14 +1515,17 @@ class AtlasFitter:
         self.shared_model_atlas = shm_atlas_view
 
         param_samples = self.shared_param_samples
-        self.shm_param_samples = self.smm.SharedMemory(size=param_samples.nbytes)
-        shm_params_view = np.ndarray(
-            param_samples.shape,
-            dtype=param_samples.dtype,
-            buffer=self.shm_param_samples.buf,
-        )
-        shm_params_view[:] = param_samples
-        self.shared_param_samples = shm_params_view
+        if param_samples.nbytes > 0:
+            self.shm_param_samples = self.smm.SharedMemory(size=param_samples.nbytes)
+            shm_params_view = np.ndarray(
+                param_samples.shape,
+                dtype=param_samples.dtype,
+                buffer=self.shm_param_samples.buf,
+            )
+            shm_params_view[:] = param_samples
+            self.shared_param_samples = shm_params_view
+        else:
+            self.shm_param_samples = None
 
         if self.shared_derived_atlas is not None:
             derived_atlas = self.shared_derived_atlas
@@ -1205,11 +1568,14 @@ class AtlasFitter:
             else None
         )
 
+        params_name = (
+            self.shm_param_samples.name if self.shm_param_samples is not None else None
+        )
         self._process_pool = multiprocessing.Pool(
             processes=cpu_count,
             initializer=init_worker,
             initargs=(
-                self.shm_param_samples.name,
+                params_name,
                 self.shared_param_samples.shape,
                 self.shm_model_atlas.name,
                 self.shared_model_atlas.shape,
@@ -1234,85 +1600,46 @@ class AtlasFitter:
             "attribute using `self.initialise_process_pool(cpu_count)` instead."
         )
 
-    def _process_fit_instructions(self):
+    def _process_fit_instructions(self) -> None:
         """
         Load the fit instructions and populate the class attributes.
 
-        Originally from `bagpipes.fitting.fitted_model`.
+        Delegates parsing to
+        `bagpipes_extended.sed._process_fit_instructions`.
         """
-        all_keys = []  # All keys in fit_instructions and subs
-        all_vals = []  # All vals in fit_instructions and subs
-
-        self.params = []  # Parameters to be fitted
-        self.limits = []  # Limits for fitted parameter values
-        self.pdfs = []  # Probability densities within lims
-        self.hyper_params = []  # Hyperparameters of prior distributions
-        self.mirror_pars = {}  # Params which mirror a fitted param
-
-        # Flatten the input fit_instructions dictionary.
-        for key, val in self.fit_instructions.items():
-            if not isinstance(val, dict):
-                all_keys.append(key)
-                all_vals.append(val)
-            else:
-                for sub_key, sub_val in val.items():
-                    all_keys.append(f"{key}:{sub_key}")
-                    all_vals.append(sub_val)
-
-        # Sort the resulting lists alphabetically by parameter name.
-        indices = np.argsort(all_keys)
-        all_vals = [all_vals[i] for i in indices]
-        all_keys.sort()
-
-        # Find parameters to be fitted and extract their priors.
-        for i in range(len(all_vals)):
-            # R_curve cannot be fitted and is either unset or must be a 2D numpy array
-            if all_keys[i] != "R_curve":
-                if isinstance(all_vals[i], tuple):
-                    self.params.append(all_keys[i])
-                    self.limits.append(all_vals[i])
-
-                    # Prior probability densities between these limits.
-                    prior_key = all_keys[i] + "_prior"
-                    if prior_key in all_keys:
-                        self.pdfs.append(all_vals[all_keys.index(prior_key)])
-
-                    else:
-                        self.pdfs.append("uniform")
-
-                    # Any hyper-parameters of these prior distributions.
-                    self.hyper_params.append({})
-                    prefix = prior_key + "_"
-                    for j in range(len(all_keys)):
-                        if all_keys[j].startswith(prefix):
-                            hyp_key = all_keys[j][len(prefix) :]
-                            self.hyper_params[-1][hyp_key] = all_vals[j]
-
-                # Find any parameters which mirror the value of a fit param.
-                if all_vals[i] in all_keys:
-                    self.mirror_pars[all_keys[i]] = all_vals[i]
-
-                if all_vals[i] == "dirichlet":
-                    n = all_vals[all_keys.index(all_keys[i][:-6])]
-                    comp = all_keys[i].split(":")[0]
-                    for k in range(1, n):
-                        self.params.append(f"{comp}:dirichletr{k}")
-                        self.pdfs.append("uniform")
-                        self.limits.append((0.0, 1.0))
-                        self.hyper_params.append({})
-
-        # Find the dimensionality of the fit
+        (
+            self.params,
+            self.limits,
+            self.pdfs,
+            self.hyper_params,
+            self.mirror_pars,
+        ) = _process_fit_instructions(self.fit_instructions)
         self.ndim = len(self.params)
-        self._z_param_idx: int | None = (
-            self.params.index("redshift") if "redshift" in self.params else None
-        )
-        self._massformed_idxs: tuple[int, ...] = tuple(
+
+        massformed_idxs = [
             i for i, name in enumerate(self.params) if "massformed" in name
+        ]
+        mirrored_targets = set(self.mirror_pars.values())
+        self._scale_models: bool = (
+            len(massformed_idxs) == 1
+            and ("agn" not in self.fit_instructions)
+            and (self.params[massformed_idxs[0]] not in mirrored_targets)
+        )
+        self._massformed_idx: int | None = (
+            massformed_idxs[0] if self._scale_models else None
+        )
+        self.sampled_params: list[str] = [
+            name for i, name in enumerate(self.params) if i != self._massformed_idx
+        ]
+        self._z_sampled_idx: int | None = (
+            self.sampled_params.index("redshift")
+            if "redshift" in self.sampled_params
+            else None
         )
 
     def _load_atlas(self, atlas_path: PathLike) -> None:
         """
-        Load the generated grid from an HDF5 file.
+        Load the prefiltered, redshift-sorted model grid from an HDF5 file.
 
         Parameters
         ----------
@@ -1323,8 +1650,9 @@ class AtlasFitter:
         ------
         ValueError
             If the fit instructions stored in the atlas file do not match
-            ``self.fit_instructions``, or if the atlas's stored
-            ``phot_units`` is not ``"ergscma"`` or ``"mujy"``.
+            ``self.fit_instructions``, if the stored ``phot_units`` is
+            unsupported, or if ``massformed_factored`` does not match the
+            model configuration.
         """
         with h5py.File(atlas_path, "r") as file:
             fit_info_str = file.attrs["fit_instructions"]
@@ -1353,40 +1681,21 @@ class AtlasFitter:
                 )
             self.atlas_phot_units = atlas_phot_units
 
-            prefiltered = bool(file.attrs.get("prefiltered", False))
-            presorted_z = bool(file.attrs.get("presorted_redshift", False))
-            has_flag_col = bool(file.attrs.get("has_unphysical_flag", True))
-
-            raw_atlas = file["model_atlas"][:]
-
-            if not prefiltered:
-                if has_flag_col:
-                    physical_idx = np.flatnonzero(
-                        (raw_atlas[:, -1] != 1.0)
-                        & np.all(np.isfinite(raw_atlas), axis=-1)
-                    )
-                    model_atlas = np.ascontiguousarray(raw_atlas[physical_idx, :-1])
-                else:
-                    physical_idx = np.flatnonzero(
-                        np.all(np.isfinite(raw_atlas), axis=-1)
-                    )
-                    model_atlas = np.ascontiguousarray(raw_atlas[physical_idx])
-            else:
-                physical_idx = None
-                model_atlas = (
-                    np.ascontiguousarray(raw_atlas[:, :-1])
-                    if has_flag_col
-                    else np.ascontiguousarray(raw_atlas)
+            factored = bool(file.attrs["massformed_factored"])
+            if factored != self._scale_models:
+                raise ValueError(
+                    f"Atlas massformed_factored={factored} does not match "
+                    f"expected scale_models={self._scale_models}."
                 )
+            massformed_ref = float(file.attrs["massformed_ref"]) if factored else None
+            self.physical_fraction = float(file.attrs["physical_fraction"])
 
-            del raw_atlas
+            model_atlas = np.ascontiguousarray(file["model_atlas"][:])
             n_valid = model_atlas.shape[0]
 
-            param_samples = np.empty((len(self.params), n_valid), dtype=float)
-            for i, k in enumerate(self.params):
-                # Read full contiguous 1D dataset into RAM before slicing (faster than HDF5 mask I/O)
-                col = file[k][:]
-                param_samples[i] = col if physical_idx is None else col[physical_idx]
+            param_samples = np.empty((len(self.sampled_params), n_valid), dtype=float)
+            for i, k in enumerate(self.sampled_params):
+                param_samples[i] = file[k][:]
 
             derived_atlas: NDArray[np.float64] | None = None
             if "derived" in file:
@@ -1396,18 +1705,7 @@ class AtlasFitter:
                         (n_valid, len(_SFH_DERIVED_VARS)), dtype=float
                     )
                     for j, var in enumerate(_SFH_DERIVED_VARS):
-                        col = derived_grp[var][:]
-                        derived_atlas[:, j] = (
-                            col if physical_idx is None else col[physical_idx]
-                        )
-
-        if not presorted_z and self._z_param_idx is not None:
-            # Reuse already-loaded redshift row instead of re-reading HDF5
-            z_order = np.argsort(param_samples[self._z_param_idx])
-            model_atlas = np.ascontiguousarray(model_atlas[z_order])
-            param_samples = np.ascontiguousarray(param_samples[:, z_order])
-            if derived_atlas is not None:
-                derived_atlas = np.ascontiguousarray(derived_atlas[z_order])
+                        derived_atlas[:, j] = derived_grp[var][:]
 
         if self._atlas_dtype is not None:
             target_dtype = np.dtype(self._atlas_dtype)
@@ -1420,6 +1718,30 @@ class AtlasFitter:
         self.shared_param_samples = param_samples
         self.shared_derived_atlas = derived_atlas
         self.n_samples = model_atlas.shape[0]
+
+        if self._scale_models:
+            mf_idx = self._massformed_idx
+            mf_limits: tuple[float, float] | None = tuple(self.limits[mf_idx])
+            mf_pdf = self.pdfs[mf_idx]
+            mf_hp = self.hyper_params[mf_idx]
+        else:
+            mf_limits = None
+            mf_pdf = "uniform"
+            mf_hp = None
+
+        self._atlas_cfg = _AtlasConfig(
+            params=tuple(self.params),
+            sampled_params=tuple(self.sampled_params),
+            z_sampled_idx=self._z_sampled_idx,
+            massformed_idx=self._massformed_idx,
+            massformed_ref=massformed_ref,
+            massformed_limits=mf_limits,
+            massformed_pdf=mf_pdf,
+            massformed_hyper_params=mf_hp,
+            scale_models=self._scale_models,
+            physical_fraction=self.physical_fraction,
+            atlas_phot_units=self.atlas_phot_units,
+        )
 
     def _setup_vars(self):
         """Set up a list of variables to go in the output catalogue."""
@@ -1451,34 +1773,6 @@ class AtlasFitter:
 
         return cols
 
-    def check_errs_dict(self, min_uncertainties: dict | None = None) -> None:
-        """
-        Initialise an optional additional uncertainty for the posterior.
-
-        This aims to reduce discretisation effects where the n-dimensional
-        parameter space is undersampled, and is equivalent to a
-        convolution of the posterior distribution with a Gaussian
-        distribution.
-
-        Parameters
-        ----------
-        min_uncertainties : dict, optional
-            A dictionary containing the (partial) names of the parameters
-            as keys, and the standard deviation of the additional
-            uncertainty. If ``None`` (default), the posterior samples will
-            not be modified.
-        """
-
-        if min_uncertainties is None:
-            self.add_errs = None
-        else:
-            self.add_errs = np.zeros((self.n_posterior, len(self.params)))
-            for k, v in min_uncertainties.items():
-                for i in [j for j, n in enumerate(self.params) if k in n]:
-                    self.add_errs[:, i] = self.rng.normal(
-                        loc=0.0, scale=v, size=self.n_posterior
-                    )
-
     def fit_catalogue(
         self,
         IDs: list[str],
@@ -1497,7 +1791,6 @@ class AtlasFitter:
         load_indices: Callable | str | None = None,
         index_list: list | None = None,
         parallel: int = 0,
-        min_uncertainties: dict | None = None,
         phot_units: str = "mujy",
     ):
         """
@@ -1574,11 +1867,6 @@ class AtlasFitter:
             By default this is 0, and the code will run on a single
             process. If set to an integer less than 0, this will run on
             the number of cores returned by `multiprocessing.cpu_count`.
-        min_uncertainties : dict, optional
-            A dictionary containing the (partial) names of the parameters
-            as keys, and the standard deviation of the additional
-            uncertainty. If ``None`` (default), the posterior samples will
-            not be modified (see ``default_min_errs`` for suggested values).
         phot_units : str, optional
             Units of the observed photometry returned by ``load_data``
             (``"mujy"`` or ``"ergscma"``). By default ``"mujy"``.
@@ -1597,6 +1885,7 @@ class AtlasFitter:
         self.load_data = load_data
         self.spectrum_exists = spectrum_exists
         self.photometry_exists = photometry_exists
+        self.make_plots = make_plots
         if vary_filt_list:
             assert len(cat_filt_list) == len(
                 self.IDs
@@ -1611,7 +1900,6 @@ class AtlasFitter:
         self.index_list = index_list
 
         self.n_objects = len(self.IDs)
-        self.done = np.zeros(self.IDs.shape[0], dtype=bool)
         self.cat = None
         self.vars = None
 
@@ -1623,8 +1911,6 @@ class AtlasFitter:
 
         self._setup_vars()
         col_names = self._setup_colnames()
-
-        self.check_errs_dict(min_uncertainties)
 
         if parallel < 0:
             n_proc = cpu_count()
@@ -1681,6 +1967,7 @@ class AtlasFitter:
             fit_data = [
                 fit_object(
                     ID=obj_id,
+                    atlas_cfg=self._atlas_cfg,
                     filt_list=fl,
                     z=z_val,
                     load_data=self.load_data,
@@ -1697,18 +1984,14 @@ class AtlasFitter:
                     full_catalogue=self.full_catalogue,
                     vars=self.vars,
                     rng_seed=self.seed,
-                    params=self.params,
                     vary_filt_list=vary_filt_list,
                     fit_instructions_str=fit_instructions_str,
                     eff_wavs=eff_wavs,
-                    z_param_idx=self._z_param_idx,
-                    massformed_idxs=self._massformed_idxs,
                     model_atlas=self.shared_model_atlas,
                     param_samples=self.shared_param_samples,
                     derived_atlas=self.shared_derived_atlas,
                     spec_gen=local_spec_gen,
                     phot_units=phot_units,
-                    atlas_phot_units=self.atlas_phot_units,
                 )
                 for obj_id, fl, z_val in tqdm(
                     zip(self.IDs, filt_iter, z_iter), total=self.n_objects
@@ -1716,6 +1999,7 @@ class AtlasFitter:
             ]
         else:
             worker_cfg = {
+                "atlas_cfg": self._atlas_cfg,
                 "load_data": self.load_data,
                 "posterior_parent_path": posterior_parent_path,
                 "out_path": self.out_path,
@@ -1732,14 +2016,10 @@ class AtlasFitter:
                 "full_catalogue": self.full_catalogue,
                 "vars": self.vars,
                 "rng_seed": self.seed,
-                "params": self.params,
                 "vary_filt_list": vary_filt_list,
                 "cat_filt_list": None if vary_filt_list else cat_filt_list,
                 "eff_wavs": eff_wavs,
-                "z_param_idx": self._z_param_idx,
-                "massformed_idxs": self._massformed_idxs,
                 "phot_units": phot_units,
-                "atlas_phot_units": self.atlas_phot_units,
             }
 
             self.initialise_process_pool(n_proc, worker_cfg=worker_cfg)

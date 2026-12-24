@@ -31,6 +31,8 @@ except Exception:
 
 from numpy.typing import ArrayLike
 
+from bagpipes_extended.sed import _process_fit_instructions
+
 __all__ = ["ExtendedSFH", "ExtendedModelGalaxy", "air_to_vac", "BagpipesSpecGenerator"]
 
 _LOG10_OVER_25 = np.log(10.0) / 2.5
@@ -825,69 +827,16 @@ class BagpipesSpecGenerator(object):
         """
         Load the fit instructions and populate the class attributes.
 
-        Originally from `bagpipes.fitting.fitted_model`.
+        Delegates parsing to
+        `bagpipes_extended.sed._process_fit_instructions`.
         """
-        all_keys = []  # All keys in fit_instructions and subs
-        all_vals = []  # All vals in fit_instructions and subs
-
-        self.params = []  # Parameters to be fitted
-        self.limits = []  # Limits for fitted parameter values
-        self.pdfs = []  # Probability densities within lims
-        self.hyper_params = []  # Hyperparameters of prior distributions
-        self.mirror_pars = {}  # Params which mirror a fitted param
-
-        # Flatten the input fit_instructions dictionary.
-        for key, val in self.fit_instructions.items():
-            if not isinstance(val, dict):
-                all_keys.append(key)
-                all_vals.append(val)
-            else:
-                for sub_key, sub_val in val.items():
-                    all_keys.append(f"{key}:{sub_key}")
-                    all_vals.append(sub_val)
-
-        # Sort the resulting lists alphabetically by parameter name.
-        indices = np.argsort(all_keys)
-        all_vals = [all_vals[i] for i in indices]
-        all_keys.sort()
-
-        # Find parameters to be fitted and extract their priors.
-        for i in range(len(all_vals)):
-            # R_curve cannot be fitted and is either unset or must be a 2D numpy array
-            if all_keys[i] != "R_curve":
-                if isinstance(all_vals[i], tuple):
-                    self.params.append(all_keys[i])
-                    self.limits.append(all_vals[i])  # Limits on prior.
-
-                    # Prior probability densities between these limits.
-                    prior_key = all_keys[i] + "_prior"
-                    if prior_key in all_keys:
-                        self.pdfs.append(all_vals[all_keys.index(prior_key)])
-                    else:
-                        self.pdfs.append("uniform")
-
-                    # Any hyper-parameters of these prior distributions.
-                    self.hyper_params.append({})
-                    prefix = prior_key + "_"
-                    for j in range(len(all_keys)):
-                        if all_keys[j].startswith(prefix):
-                            hyp_key = all_keys[j][len(prefix) :]
-                            self.hyper_params[-1][hyp_key] = all_vals[j]
-
-                # Find any parameters which mirror the value of a fit param.
-                if all_vals[i] in all_keys:
-                    self.mirror_pars[all_keys[i]] = all_vals[i]
-
-                if all_vals[i] == "dirichlet":
-                    n = all_vals[all_keys.index(all_keys[i][:-6])]
-                    comp = all_keys[i].split(":")[0]
-                    for k in range(1, n):
-                        self.params.append(f"{comp}:dirichletr{k}")
-                        self.pdfs.append("uniform")
-                        self.limits.append((0.0, 1.0))
-                        self.hyper_params.append({})
-
-        # Find the dimensionality of the fit
+        (
+            self.params,
+            self.limits,
+            self.pdfs,
+            self.hyper_params,
+            self.mirror_pars,
+        ) = _process_fit_instructions(self.fit_instructions)
         self.ndim = len(self.params)
 
     def update_model_components(self, param: ArrayLike, in_place: bool = False) -> dict:

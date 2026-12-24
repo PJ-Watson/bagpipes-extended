@@ -2,23 +2,20 @@
 Unit tests for the AtlasFitter module using pytest.
 """
 
-import os
 from pathlib import Path
 from typing import Any, Generator
-from unittest.mock import MagicMock, mock_open, patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-from astropy.table import Table
 from numpy.typing import NDArray
 
-# Assuming the module is named atlas_fitter_module.py
 from bagpipes_extended.sed.atlas_fitter import (
     AtlasFitter,
+    _AtlasConfig,
     fit_object,
     fit_single,
     init_worker,
-    temp_chdir,
 )
 
 
@@ -170,31 +167,6 @@ class TestAtlasFitterSuite:
         assert "UV_colour" in base_fitter.vars
         assert "chisq_phot" in colnames_full
 
-    def test_check_errs_dict(self, base_fitter: AtlasFitter) -> None:
-        """
-        Validate the additional uncertainties.
-
-        Check that the uncertainties match dimensions and inject random
-        distributions properly.
-
-        Parameters
-        ----------
-        base_fitter : AtlasFitter
-            The base initialized AtlasFitter fixture under test.
-        """
-        # When uncertainties dict is None
-        base_fitter.check_errs_dict(min_uncertainties=None)
-        assert base_fitter.add_errs is None
-
-        # When standard errors are explicitly specified
-        min_uncertainties = {"redshift": 0.05, "massformed": 0.01}
-        base_fitter.check_errs_dict(min_uncertainties=min_uncertainties)
-
-        assert base_fitter.add_errs.shape == (base_fitter.n_posterior, base_fitter.ndim)
-        # Check that error mapping targets the matching index locations
-        redshift_idx = base_fitter.params.index("redshift")
-        assert not np.all(base_fitter.add_errs[:, redshift_idx] == 0)
-
     def test_context_manager_cleanup(
         self,
         sample_fit_instructions: dict,
@@ -218,6 +190,7 @@ class TestAtlasFitterSuite:
                 sample_fit_instructions, tmp_path / "a.h5", tmp_path / "out"
             ) as fitter:
                 fitter._process_pool = MagicMock()
+                fitter.smm = MagicMock()
                 mock_pool = fitter._process_pool
                 mock_smm = fitter.smm
 
@@ -310,15 +283,18 @@ class TestFunctionalFitHelpers:
         tmp_path : pathlib.Path
             The built-in Pytest temporary directory fixture path.
         """
-        # Setup mock behavior outputs
-        mock_fit_single.return_value = {
-            "samples2d": np.ones((5, 2)),
-            "lnlike": np.zeros(5),
-            "lnz": 12.5,
-            "lnz_err": 0.2,
-            "median": [1.0, 2.0],
-            "conf_int": [[0.8, 1.8], [1.2, 2.2]],
-        }
+        # Setup mock behavior outputs (fit_object calls return_derived=True)
+        mock_fit_single.return_value = (
+            {
+                "samples2d": np.array([[1.1], [1.2], [1.3]]),
+                "lnlike": np.zeros(3),
+                "lnz": 12.5,
+                "lnz_err": 0.2,
+                "median": [1.2],
+                "conf_int": [[1.1], [1.3]],
+            },
+            {"redshift": np.array([1.1, 1.2, 1.3])},
+        )
         # Mock structural components needed by posterior_obj.samples
         mock_post_instance = MagicMock()
         mock_post_instance.samples = {"redshift": np.array([1.1, 1.2, 1.3])}
@@ -329,14 +305,19 @@ class TestFunctionalFitHelpers:
         out_path = tmp_path / "out"
         out_path.mkdir()
 
+        atlas_cfg = _AtlasConfig(
+            params=("redshift",),
+            sampled_params=("redshift",),
+            z_sampled_idx=0,
+        )
         row = fit_object(
             ID="1234",
+            atlas_cfg=atlas_cfg,
             load_data=MagicMock(),
             posterior_parent_path=parent_path,
             out_path=out_path,
             vars=["redshift"],
             z=1.0,
-            params=["redshift"],
             rng_seed=42,
         )
 
@@ -344,29 +325,6 @@ class TestFunctionalFitHelpers:
         assert row["#ID"] == "1234"
         assert row["log_evidence"] == 12.5
         assert row["redshift_50"] == 1.2  # Median calculation check
-
-    def test_temp_chdir(self, tmp_path: Path) -> None:
-        """
-        Ensure temp_chdir successfully updates and restores CWD.
-
-        This test verifies that entering the context manager changes the
-        current working directory to the target path, and exiting the context
-        correctly restores the original working directory.
-
-        Parameters
-        ----------
-        tmp_path : pathlib.Path
-            The built-in Pytest temporary directory fixture path used to
-            create the target destination.
-        """
-        original_cwd = os.getcwd()
-        target_dir = tmp_path / "nested_dir"
-        target_dir.mkdir()
-
-        with temp_chdir(target_dir):
-            assert os.getcwd() == os.path.abspath(target_dir)
-
-        assert os.getcwd() == original_cwd
 
     @patch("bagpipes_extended.sed.atlas_fitter.shared_memory.SharedMemory")
     @patch("bagpipes_extended.sed.atlas_fitter.np.ndarray")
@@ -424,9 +382,13 @@ class TestUnitsScalingAndDtypeFixes:
         model_atlas: NDArray[np.floating],
         param_dict: dict[str, NDArray[np.floating]],
         phot_units: str = "ergscma",
+        massformed_factored: bool = False,
+        massformed_ref: float | None = None,
+        massformed_param: str | None = None,
+        physical_fraction: float = 1.0,
     ) -> None:
         """
-        Write a minimal prefiltered HDF5 atlas for unit tests.
+        Write a minimal streamlined HDF5 atlas for unit tests.
 
         Parameters
         ----------
@@ -437,20 +399,35 @@ class TestUnitsScalingAndDtypeFixes:
         model_atlas : ndarray of float, shape (n_samples, n_bands)
             Simulated model photometry grid to store in the atlas.
         param_dict : dict of {str: ndarray of float}
-            Mapping from parameter names to 1D arrays of shape
+            Mapping from sampled parameter names to 1D arrays of shape
             ``(n_samples,)`` containing the corresponding parameter values.
         phot_units : str, optional
             Photometry units recorded in ``model_kwargs`` (``"ergscma"``
             or ``"mujy"``). By default ``"ergscma"``.
+        massformed_factored : bool, optional
+            Whether a single free ``massformed`` parameter was factored out
+            at ``massformed_ref``. By default ``False``.
+        massformed_ref : float, optional
+            Reference ``log10`` mass used when ``massformed_factored=True``.
+            By default ``None``.
+        massformed_param : str, optional
+            Name of the factored ``massformed`` parameter. By default
+            ``None``.
+        physical_fraction : float, optional
+            Fraction of generated models retained after filtering. By
+            default ``1.0``.
         """
         import h5py
 
         with h5py.File(path, "w") as h5f:
             h5f.attrs["fit_instructions"] = str(fit_instructions)
             h5f.attrs["model_kwargs"] = str({"phot_units": phot_units})
-            h5f.attrs["prefiltered"] = True
-            h5f.attrs["presorted_redshift"] = True
-            h5f.attrs["has_unphysical_flag"] = False
+            h5f.attrs["massformed_factored"] = bool(massformed_factored)
+            h5f.attrs["physical_fraction"] = float(physical_fraction)
+            if massformed_factored:
+                h5f.attrs["massformed_ref"] = float(massformed_ref)
+                if massformed_param is not None:
+                    h5f.attrs["massformed_param"] = massformed_param
             for k, arr in param_dict.items():
                 h5f.create_dataset(k, data=arr)
             h5f.create_dataset("model_atlas", data=model_atlas)
@@ -546,7 +523,6 @@ class TestUnitsScalingAndDtypeFixes:
 
         atlas_mujy = np.array([[1.0, 2.0, 3.0], [2.0, 1.0, 0.5]], dtype=np.float64)
         atlas_erg = atlas_mujy * conv[np.newaxis, :]
-        params_arr = np.array([9.0, 10.0], dtype=np.float64)
 
         path_erg = tmp_path / "atlas_erg.h5"
         path_mujy = tmp_path / "atlas_mujy.h5"
@@ -554,15 +530,21 @@ class TestUnitsScalingAndDtypeFixes:
             path_erg,
             fit_instructions,
             atlas_erg,
-            {"continuity:massformed": params_arr},
+            {},
             phot_units="ergscma",
+            massformed_factored=True,
+            massformed_ref=10.0,
+            massformed_param="continuity:massformed",
         )
         self._write_test_atlas(
             path_mujy,
             fit_instructions,
             atlas_mujy,
-            {"continuity:massformed": params_arr},
+            {},
             phot_units="mujy",
+            massformed_factored=True,
+            massformed_ref=10.0,
+            massformed_param="continuity:massformed",
         )
 
         obs_mujy = np.column_stack([atlas_mujy[0] * 1.5, np.array([0.1, 0.2, 0.3])])
@@ -585,29 +567,26 @@ class TestUnitsScalingAndDtypeFixes:
             with pytest.raises(ValueError, match="Photometry unit mismatch"):
                 fit_single(
                     gal_mujy,
-                    params=fitter_erg.params,
+                    atlas_cfg=fitter_erg._atlas_cfg,
                     model_atlas=fitter_erg.shared_model_atlas,
                     param_samples=fitter_erg.shared_param_samples,
-                    atlas_phot_units=fitter_erg.atlas_phot_units,
                 )
 
             res_erg = fit_single(
                 gal_erg,
+                atlas_cfg=fitter_erg._atlas_cfg,
                 n_posterior=20,
                 rng_seed=123,
-                params=fitter_erg.params,
                 model_atlas=fitter_erg.shared_model_atlas,
                 param_samples=fitter_erg.shared_param_samples,
-                atlas_phot_units=fitter_erg.atlas_phot_units,
             )
             res_mujy = fit_single(
                 gal_mujy,
+                atlas_cfg=fitter_mujy._atlas_cfg,
                 n_posterior=20,
                 rng_seed=123,
-                params=fitter_mujy.params,
                 model_atlas=fitter_mujy.shared_model_atlas,
                 param_samples=fitter_mujy.shared_param_samples,
-                atlas_phot_units=fitter_mujy.atlas_phot_units,
             )
             np.testing.assert_allclose(res_erg["samples2d"], res_mujy["samples2d"])
             np.testing.assert_allclose(
@@ -619,8 +598,11 @@ class TestUnitsScalingAndDtypeFixes:
             bad_units_path,
             fit_instructions,
             atlas_erg,
-            {"continuity:massformed": params_arr},
+            {},
             phot_units="jy",
+            massformed_factored=True,
+            massformed_ref=10.0,
+            massformed_param="continuity:massformed",
         )
         with pytest.raises(ValueError, match="Unsupported atlas phot_units"):
             AtlasFitter(fit_instructions, bad_units_path, tmp_path / "out_bad")
@@ -641,25 +623,34 @@ class TestUnitsScalingAndDtypeFixes:
 
         # Model 0 yields negative numerator (scaling=0), model 1 yields positive scaling
         atlas = np.array([[0.0, 10.0], [10.0, 0.0]], dtype=np.float64)
-        param_samples = np.array([[8.0, 9.0]], dtype=np.float64)
-        phot_partial = np.array([[5000.0, 2.0, 0.5], [8000.0, -5.0, 0.5]])
+        param_samples = np.array([[0.1, 1.5]], dtype=np.float64)
+        atlas_cfg = _AtlasConfig(
+            params=("continuity:massformed", "dust:Av"),
+            sampled_params=("dust:Av",),
+            massformed_idx=0,
+            massformed_ref=9.0,
+            massformed_limits=(0.0, 20.0),
+            scale_models=True,
+        )
+        phot_partial = np.array([[5000.0, 2.0, 0.01], [8000.0, -5.0, 0.01]])
         gal_partial = _FastPhotGalaxy("p", phot_partial, out_units="ergscma")
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             res = fit_single(
                 gal_partial,
+                atlas_cfg=atlas_cfg,
                 n_posterior=30,
                 rng_seed=1,
-                params=["continuity:massformed"],
                 model_atlas=atlas,
                 param_samples=param_samples,
             )
         assert not caught
         assert np.all(np.isfinite(res["samples2d"]))
-        # Only model 1 (massformed=9.0, scaling=0.2) should be selected
+        # Only model 1 (dust:Av=1.5, scaling=0.2) should be selected
+        assert np.all(res["samples2d"][:, 1] == 1.5)
         expected_mass = 9.0 + np.log10(0.2)
-        np.testing.assert_allclose(res["samples2d"][:, 0], expected_mass)
+        np.testing.assert_allclose(res["samples2d"][:, 0], expected_mass, atol=0.02)
 
         # All-negative observations -> no positive-scaling model exists
         phot_neg = np.array([[5000.0, -2.0, 0.5], [8000.0, -3.0, 0.5]])
@@ -668,9 +659,9 @@ class TestUnitsScalingAndDtypeFixes:
             warnings.simplefilter("always")
             res_neg = fit_single(
                 gal_neg,
+                atlas_cfg=atlas_cfg,
                 n_posterior=10,
                 rng_seed=1,
-                params=["continuity:massformed"],
                 model_atlas=atlas,
                 param_samples=param_samples,
             )
@@ -699,14 +690,16 @@ class TestUnitsScalingAndDtypeFixes:
         fit_instructions = {"redshift": 0.5, "continuity": {"massformed": (8.0, 12.0)}}
         rng = np.random.default_rng(seed=99)
         atlas_f32 = rng.uniform(1e-21, 5e-20, size=(20, 5)).astype(np.float32)
-        params_arr = np.linspace(8.5, 10.5, 20, dtype=np.float64)
         atlas_path = tmp_path / "atlas_f32.h5"
         self._write_test_atlas(
             atlas_path,
             fit_instructions,
             atlas_f32,
-            {"continuity:massformed": params_arr},
+            {},
             phot_units="ergscma",
+            massformed_factored=True,
+            massformed_ref=10.0,
+            massformed_param="continuity:massformed",
         )
 
         wavs = np.linspace(10000.0, 40000.0, 5)
@@ -727,17 +720,17 @@ class TestUnitsScalingAndDtypeFixes:
 
             r32 = fit_single(
                 gal,
+                atlas_cfg=f32._atlas_cfg,
                 n_posterior=25,
                 rng_seed=42,
-                params=f32.params,
                 model_atlas=f32.shared_model_atlas,
                 param_samples=f32.shared_param_samples,
             )
             r64 = fit_single(
                 gal,
+                atlas_cfg=f64._atlas_cfg,
                 n_posterior=25,
                 rng_seed=42,
-                params=f64.params,
                 model_atlas=f64.shared_model_atlas,
                 param_samples=f64.shared_param_samples,
             )
@@ -748,3 +741,365 @@ class TestUnitsScalingAndDtypeFixes:
             AtlasFitter(
                 fit_instructions, atlas_path, tmp_path / "out16", atlas_dtype=np.float16
             )
+
+
+class TestEvidenceMassBoundsAndFactoring:
+    """
+    Tests for marginal log-evidence, mass bounds, and mass factoring.
+
+    Verifies Monte Carlo ``lnz`` / ``lnz_err`` / ``n_eff`` estimation,
+    ``massformed`` prior-bound enforcement and Laplace marginalization,
+    unscaled handling for fixed-mass, AGN, and multi-component models, and
+    `AtlasGenerator` mass factoring.
+    """
+
+    def test_lnz_lnz_err_n_eff_and_physical_fraction(self) -> None:
+        """
+        Verify marginal log-evidence, error, and effective sample size.
+
+        Compares `fit_single` outputs against direct Monte Carlo
+        integration over unscaled models, including the
+        ``physical_fraction`` prior-volume correction.
+        """
+        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+
+        rng = np.random.default_rng(seed=17)
+        atlas = rng.uniform(1.0, 3.0, size=(200, 4)).astype(np.float64)
+        param_samples = rng.uniform(0.5, 2.0, size=(1, 200)).astype(np.float64)
+        obs = atlas[12].copy()
+        err = np.full(4, 0.25, dtype=np.float64)
+        gal = _FastPhotGalaxy(
+            "mc", np.column_stack([np.linspace(1e4, 4e4, 4), obs, err]), "ergscma"
+        )
+
+        chisq = np.sum(((atlas - obs) / err) ** 2, axis=1)
+        k_phot = -0.5 * np.sum(np.log(2.0 * np.pi * err**2))
+        c_min = float(np.min(chisq))
+        w = np.exp(-0.5 * (chisq - c_min))
+        w_sum = float(np.sum(w))
+        expected_n_eff = (w_sum**2) / float(np.sum(w**2))
+        expected_lnz = k_phot - 0.5 * c_min + np.log(w_sum / atlas.shape[0])
+        expected_err = np.sqrt(1.0 / expected_n_eff - 1.0 / atlas.shape[0])
+
+        cfg = _AtlasConfig(
+            params=("dust:Av",),
+            sampled_params=("dust:Av",),
+            scale_models=False,
+        )
+        res = fit_single(
+            gal,
+            atlas_cfg=cfg,
+            n_posterior=100,
+            rng_seed=5,
+            model_atlas=atlas,
+            param_samples=param_samples,
+        )
+        np.testing.assert_allclose(res["lnz"], expected_lnz, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(res["lnz_err"], expected_err, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(res["n_eff"], expected_n_eff, rtol=1e-12, atol=1e-12)
+
+        cfg_pf = _AtlasConfig(
+            params=("dust:Av",),
+            sampled_params=("dust:Av",),
+            scale_models=False,
+            physical_fraction=0.6,
+        )
+        res_pf = fit_single(
+            gal,
+            atlas_cfg=cfg_pf,
+            n_posterior=100,
+            rng_seed=5,
+            model_atlas=atlas,
+            param_samples=param_samples,
+        )
+        np.testing.assert_allclose(
+            res_pf["lnz"], expected_lnz + np.log(0.6), rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(res_pf["lnz_err"], expected_err, rtol=1e-12)
+
+    def test_massformed_bounds_and_non_uniform_prior(self) -> None:
+        """
+        Verify ``massformed`` bound enforcement and Gaussian prior weighting.
+
+        Confirms that posterior samples never leave the declared
+        ``massformed`` prior bounds even when the unconstrained scaling
+        lies far outside them, that clamped chi-squared values include the
+        exact boundary penalty, and that a Gaussian ``massformed`` prior
+        shifts the posterior toward its mean.
+        """
+        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+
+        # Reference mass = 9.0, prior = (8.5, 9.5); unconstrained scaling = 100 (+2 dex)
+        atlas = np.array([[1.0, 1.0, 1.0]], dtype=np.float64)
+        param_samples = np.empty((0, 1), dtype=np.float64)
+        obs = np.array([100.0, 100.0, 100.0], dtype=np.float64)
+        err = np.full(3, 5.0, dtype=np.float64)
+        gal = _FastPhotGalaxy(
+            "b", np.column_stack([np.array([1e4, 2e4, 3e4]), obs, err]), "ergscma"
+        )
+
+        cfg_hi = _AtlasConfig(
+            params=("continuity:massformed",),
+            sampled_params=(),
+            massformed_idx=0,
+            massformed_ref=9.0,
+            massformed_limits=(8.5, 9.5),
+            scale_models=True,
+        )
+        res_hi = fit_single(
+            gal,
+            atlas_cfg=cfg_hi,
+            n_posterior=200,
+            rng_seed=11,
+            model_atlas=atlas,
+            param_samples=param_samples,
+        )
+        assert np.all(res_hi["samples2d"][:, 0] >= 8.5)
+        assert np.all(res_hi["samples2d"][:, 0] <= 9.5)
+        assert np.median(res_hi["samples2d"][:, 0]) > 9.4
+        expected_chisq = np.sum(
+            (
+                (atlas[0] * 10.0 ** (res_hi["samples2d"][:, 0] - 9.0)[:, None] - obs)
+                / err
+            )
+            ** 2,
+            axis=1,
+        )
+        np.testing.assert_allclose(res_hi["chisq_phot"], expected_chisq, rtol=1e-10)
+
+        # Gaussian prior with wide photometric uncertainty pulls mass toward mu
+        obs_faint = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+        err_faint = np.array([0.8, 0.8, 0.8], dtype=np.float64)
+        gal_faint = _FastPhotGalaxy(
+            "g",
+            np.column_stack([np.array([1e4, 2e4, 3e4]), obs_faint, err_faint]),
+            "ergscma",
+        )
+        cfg_u = _AtlasConfig(
+            params=("continuity:massformed",),
+            sampled_params=(),
+            massformed_idx=0,
+            massformed_ref=9.0,
+            massformed_limits=(7.0, 11.0),
+            massformed_pdf="uniform",
+            massformed_hyper_params={},
+            scale_models=True,
+        )
+        cfg_g = _AtlasConfig(
+            params=("continuity:massformed",),
+            sampled_params=(),
+            massformed_idx=0,
+            massformed_ref=9.0,
+            massformed_limits=(7.0, 11.0),
+            massformed_pdf="Gaussian",
+            massformed_hyper_params={"mu": 8.0, "sigma": 0.2},
+            scale_models=True,
+        )
+        res_u = fit_single(
+            gal_faint,
+            atlas_cfg=cfg_u,
+            n_posterior=2000,
+            rng_seed=19,
+            model_atlas=atlas,
+            param_samples=param_samples,
+        )
+        res_g = fit_single(
+            gal_faint,
+            atlas_cfg=cfg_g,
+            n_posterior=2000,
+            rng_seed=19,
+            model_atlas=atlas,
+            param_samples=param_samples,
+        )
+        assert np.median(res_g["samples2d"][:, 0]) < np.median(res_u["samples2d"][:, 0])
+        assert abs(np.median(res_g["samples2d"][:, 0]) - 8.0) < 0.3
+
+    def test_fixed_mass_agn_multi_and_factored_mismatch(self, tmp_path: Path) -> None:
+        """
+        Verify unscaled mode for fixed-mass, AGN, and multi-component models.
+
+        Confirms that `AtlasFitter` sets ``_scale_models = False`` when no
+        free ``massformed`` parameter is present, when an ``"agn"``
+        component is included, or when multiple free ``massformed``
+        parameters exist, and raises ``ValueError`` when an atlas's
+        ``massformed_factored`` flag disagrees with the model configuration.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+
+        # Fixed massformed
+        fixed_fi = {
+            "redshift": 0.5,
+            "exponential": {"massformed": 9.5, "age": (0.1, 2.0)},
+        }
+        atlas = np.array([[1.0, 2.0], [3.0, 6.0]], dtype=np.float64)
+        fixed_path = tmp_path / "atlas_fixed.h5"
+        TestUnitsScalingAndDtypeFixes._write_test_atlas(
+            fixed_path,
+            fixed_fi,
+            atlas,
+            {"exponential:age": np.array([0.5, 1.5])},
+            massformed_factored=False,
+        )
+
+        # AGN component present with free massformed
+        agn_fi = {
+            "redshift": 0.5,
+            "exponential": {"massformed": (8.0, 11.0), "age": 1.0},
+            "agn": {"alphalam": 1.0, "f5100A": (1e-20, 1e-18)},
+        }
+        agn_path = tmp_path / "atlas_agn.h5"
+        TestUnitsScalingAndDtypeFixes._write_test_atlas(
+            agn_path,
+            agn_fi,
+            atlas,
+            {
+                "agn:f5100A": np.array([1e-19, 2e-19]),
+                "exponential:massformed": np.array([9.0, 10.0]),
+            },
+            massformed_factored=False,
+        )
+
+        # Multi-component free massformed
+        multi_fi = {
+            "redshift": 0.5,
+            "exponential": {"massformed": (8.0, 11.0), "age": 1.0},
+            "burst": {"massformed": (6.0, 10.0), "age": 0.5},
+        }
+        multi_path = tmp_path / "atlas_multi.h5"
+        TestUnitsScalingAndDtypeFixes._write_test_atlas(
+            multi_path,
+            multi_fi,
+            atlas,
+            {
+                "burst:massformed": np.array([7.0, 8.0]),
+                "exponential:massformed": np.array([9.0, 10.0]),
+            },
+            massformed_factored=False,
+        )
+
+        gal = _FastPhotGalaxy(
+            "u", np.array([[1e4, 3.0, 0.2], [2e4, 6.0, 0.2]]), "ergscma"
+        )
+
+        with (
+            AtlasFitter(fixed_fi, fixed_path, tmp_path / "out_fixed") as f_fixed,
+            AtlasFitter(agn_fi, agn_path, tmp_path / "out_agn") as f_agn,
+            AtlasFitter(multi_fi, multi_path, tmp_path / "out_multi") as f_multi,
+        ):
+            assert f_fixed._scale_models is False
+            assert f_agn._scale_models is False
+            assert f_multi._scale_models is False
+
+            res_fixed = fit_single(
+                gal,
+                atlas_cfg=f_fixed._atlas_cfg,
+                n_posterior=20,
+                rng_seed=3,
+                model_atlas=f_fixed.shared_model_atlas,
+                param_samples=f_fixed.shared_param_samples,
+            )
+            assert np.all(res_fixed["samples2d"][:, 0] == 1.5)
+            np.testing.assert_allclose(res_fixed["chisq_phot"], 0.0, atol=1e-12)
+
+            res_agn = fit_single(
+                gal,
+                atlas_cfg=f_agn._atlas_cfg,
+                n_posterior=20,
+                rng_seed=3,
+                model_atlas=f_agn.shared_model_atlas,
+                param_samples=f_agn.shared_param_samples,
+            )
+            # Model 1 matches exactly unscaled, so massformed must remain 10.0
+            mf_col = f_agn.params.index("exponential:massformed")
+            assert np.all(res_agn["samples2d"][:, mf_col] == 10.0)
+            np.testing.assert_allclose(res_agn["chisq_phot"], 0.0, atol=1e-12)
+
+        # Mismatched massformed_factored flag must raise ValueError on load
+        bad_factored_path = tmp_path / "atlas_bad_factored.h5"
+        TestUnitsScalingAndDtypeFixes._write_test_atlas(
+            bad_factored_path,
+            fixed_fi,
+            atlas,
+            {"exponential:age": np.array([0.5, 1.5])},
+            massformed_factored=True,
+            massformed_ref=9.5,
+        )
+        with pytest.raises(ValueError, match="massformed_factored"):
+            AtlasFitter(fixed_fi, bad_factored_path, tmp_path / "out_bad_factored")
+
+    def test_atlas_generator_mass_factoring_and_metadata(self, tmp_path: Path) -> None:
+        """
+        Verify ``AtlasGenerator`` mass factoring and HDF5 metadata attributes.
+
+        Checks that single-component free-``massformed`` models are always
+        factored out at the prior midpoint and omitted from the stored
+        sampled parameter datasets, with ``massformed_factored=True``,
+        ``massformed_ref``, ``massformed_param``, and
+        ``physical_fraction`` written to HDF5, while AGN and
+        multi-component mass models automatically disable factoring.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        import h5py
+
+        from bagpipes_extended.sed.atlas_generator import AtlasGenerator
+
+        fi_single = {
+            "redshift": 0.5,
+            "exponential": {"massformed": (8.0, 12.0), "age": (0.1, 2.0)},
+        }
+        with (
+            patch(
+                "bagpipes_extended.sed.atlas_generator.BagpipesSpecGenerator"
+            ) as mock_sg,
+            AtlasGenerator(fi_single, filt_list=["f1", "f2"]) as gen,
+        ):
+            mock_sg.return_value.sample_phot.side_effect = [
+                np.array([1.0, 2.0, 0.0]),
+                np.array([1.0, 2.0, 1.0]),
+                np.array([2.0, 4.0, 0.0]),
+                np.array([3.0, 6.0, 0.0]),
+            ]
+            assert gen._factored_mass_idx == gen.params.index("exponential:massformed")
+            assert gen._factored_mass_ref == 10.0
+            assert "exponential:massformed" not in gen.sampled_params
+
+            gen.gen_samples(n_samples=4, seed=42, sampling="sobol", store_derived=False)
+            assert gen.param_vectors.shape == (4, len(gen.sampled_params))
+
+            out_path = tmp_path / "factored.h5"
+            gen.write_samples(out_path)
+
+        with h5py.File(out_path, "r") as h5f:
+            assert bool(h5f.attrs["massformed_factored"]) is True
+            assert float(h5f.attrs["massformed_ref"]) == 10.0
+            assert str(h5f.attrs["massformed_param"]) == "exponential:massformed"
+            assert int(h5f.attrs["n_generated"]) == 4
+            assert int(h5f.attrs["n_physical"]) == 3
+            np.testing.assert_allclose(float(h5f.attrs["physical_fraction"]), 0.75)
+            assert "exponential:massformed" not in h5f
+            assert "exponential:age" in h5f
+
+        fi_agn = {
+            "redshift": 0.5,
+            "exponential": {"massformed": (8.0, 12.0), "age": (0.1, 2.0)},
+            "agn": {"f5100A": (1e-20, 1e-18)},
+        }
+        with AtlasGenerator(fi_agn, filt_list=["f1"]) as gen_agn:
+            assert gen_agn._factored_mass_idx is None
+
+        fi_multi = {
+            "redshift": 0.5,
+            "exponential": {"massformed": (8.0, 12.0), "age": (0.1, 2.0)},
+            "burst": {"massformed": (6.0, 10.0), "age": 0.5},
+        }
+        with AtlasGenerator(fi_multi, filt_list=["f1"]) as gen_multi:
+            assert gen_multi._factored_mass_idx is None
