@@ -35,6 +35,7 @@ from bagpipes_extended.sed import (
     _DERIVED_VAR_TO_IDX,
     _SFH_DERIVED_SET,
     _SFH_DERIVED_VARS,
+    _VALID_PHOT_UNITS,
 )
 from bagpipes_extended.sed.specgen import (
     BagpipesSpecGenerator,
@@ -93,8 +94,11 @@ class _FastPhotGalaxy:
         The unique identifier for the galaxy in the catalogue.
     photometry : ndarray of float, shape (n_bands, 3)
         The observed photometric data, with columns of filter effective
-        wavelength in Angstroms, flux in erg/s/cm^2/A, and flux error in
+        wavelength in Angstroms, flux in ``out_units``, and flux error in
         the same units.
+    out_units : str, optional
+        Units of the photometric fluxes and errors (``"ergscma"`` or
+        ``"mujy"``). By default ``"ergscma"``.
 
     Attributes
     ----------
@@ -108,6 +112,9 @@ class _FastPhotGalaxy:
         Always ``False`` for photometric-only galaxies.
     index_list : None
         Always ``None`` (spectral indices are not loaded).
+    out_units : str
+        Units of the stored photometric fluxes and errors (``"ergscma"``
+        or ``"mujy"``).
     """
 
     __slots__ = (
@@ -116,23 +123,32 @@ class _FastPhotGalaxy:
         "photometry_exists",
         "spectrum_exists",
         "index_list",
+        "out_units",
     )
 
-    def __init__(self, ID: str, photometry: NDArray[np.floating]) -> None:
+    def __init__(
+        self,
+        ID: str,
+        photometry: NDArray[np.floating],
+        out_units: str = "ergscma",
+    ) -> None:
         self.ID = str(ID)
         self.photometry = photometry
         self.photometry_exists = True
         self.spectrum_exists = False
         self.index_list = None
+        self.out_units = out_units
 
 
 def _load_fast_phot_galaxy(
     ID: str,
     load_data: Callable[[str], ArrayLike],
     eff_wavs: NDArray[np.floating],
+    phot_units: str = "mujy",
+    out_units: str = "ergscma",
 ) -> _FastPhotGalaxy:
     """
-    Load photometry via ``load_data(ID)`` and convert to erg/s/cm^2/A.
+    Load photometry via ``load_data(ID)`` and convert to ``out_units``.
 
     Parameters
     ----------
@@ -140,22 +156,53 @@ def _load_fast_phot_galaxy(
         The unique identifier for the galaxy in the catalogue.
     load_data : callable
         A function which takes ``ID`` as an argument and returns a 2D array
-        of photometric fluxes and flux errors in microjanskys.
+        of photometric fluxes and flux errors in ``phot_units``.
     eff_wavs : ndarray of float, shape (n_bands,)
         The effective wavelengths of the photometric filters in Angstroms.
+    phot_units : str, optional
+        Units of the observed photometry returned by ``load_data``
+        (``"mujy"`` or ``"ergscma"``). By default ``"mujy"``.
+    out_units : str, optional
+        Target photometry units matching the atlas (``"ergscma"`` or
+        ``"mujy"``). By default ``"ergscma"``.
 
     Returns
     -------
     _FastPhotGalaxy
         A lightweight container holding the converted photometry.
+
+    Raises
+    ------
+    ValueError
+        If ``phot_units`` or ``out_units`` is not ``"ergscma"`` or
+        ``"mujy"``.
     """
+    if phot_units not in _VALID_PHOT_UNITS:
+        raise ValueError(
+            f"Unsupported phot_units {phot_units!r}. Expected one of {_VALID_PHOT_UNITS}."
+        )
+    if out_units not in _VALID_PHOT_UNITS:
+        raise ValueError(
+            f"Unsupported out_units {out_units!r}. Expected one of {_VALID_PHOT_UNITS}."
+        )
+
     phot_nowavs = np.asarray(load_data(str(ID)), dtype=float)
-    conv = (1e-29 * 2.9979e18) / (eff_wavs**2)
     photometry = np.empty((eff_wavs.size, 3), dtype=float)
     photometry[:, 0] = eff_wavs
-    photometry[:, 1] = phot_nowavs[:, 0] * conv
-    photometry[:, 2] = phot_nowavs[:, 1] * conv
-    return _FastPhotGalaxy(ID=ID, photometry=photometry)
+
+    if phot_units == out_units:
+        photometry[:, 1] = phot_nowavs[:, 0]
+        photometry[:, 2] = phot_nowavs[:, 1]
+    else:
+        conv = (1e-29 * 2.9979e18) / (eff_wavs**2)
+        if phot_units == "mujy" and out_units == "ergscma":
+            photometry[:, 1] = phot_nowavs[:, 0] * conv
+            photometry[:, 2] = phot_nowavs[:, 1] * conv
+        else:
+            photometry[:, 1] = phot_nowavs[:, 0] / conv
+            photometry[:, 2] = phot_nowavs[:, 1] / conv
+
+    return _FastPhotGalaxy(ID=ID, photometry=photometry, out_units=out_units)
 
 
 def _derive_object_seed(base_seed: int | None, ID: str) -> int | None:
@@ -435,6 +482,7 @@ def fit_single(
     param_samples: NDArray[np.floating] | None = None,
     derived_atlas: NDArray[np.floating] | None = None,
     return_derived: bool = False,
+    atlas_phot_units: str | None = None,
 ) -> dict | tuple[dict, dict[str, NDArray[np.float64]] | None]:
     """
     Fit a single `bagpipes.galaxy` (or `_FastPhotGalaxy`) object.
@@ -473,6 +521,11 @@ def fit_single(
         If ``True``, return ``(results, derived_samples)`` where
         ``derived_samples`` is a dict of scaled SFH derived quantities (or
         ``None`` if ``derived_atlas`` is unavailable). By default ``False``.
+    atlas_phot_units : str, optional
+        Photometry units of ``model_atlas`` (``"ergscma"`` or ``"mujy"``).
+        If provided and ``galaxy`` defines ``out_units``, verify that
+        ``galaxy.out_units`` matches ``atlas_phot_units`` before computing
+        likelihoods. By default ``None`` (no unit check is performed).
 
     Returns
     -------
@@ -487,8 +540,9 @@ def fit_single(
     Raises
     ------
     ValueError
-        If ``galaxy`` does not contain photometric data, if ``z_range`` is
-        not covered by the model atlas, or if no atlas samples fall within
+        If ``galaxy`` does not contain photometric data, if photometry
+        units do not match ``atlas_phot_units``, if ``z_range`` is not
+        covered by the model atlas, or if no atlas samples fall within
         ``z_range``.
     """
     rng = np.random.default_rng(seed=rng_seed)
@@ -507,8 +561,15 @@ def fit_single(
             i for i, name in enumerate(params) if "massformed" in name
         )
 
+    if atlas_phot_units is not None and hasattr(galaxy, "out_units"):
+        if galaxy.out_units != atlas_phot_units:
+            raise ValueError(
+                f"Photometry unit mismatch: galaxy photometry is in "
+                f"{galaxy.out_units!r}, but model atlas is in {atlas_phot_units!r}."
+            )
+
     if galaxy.photometry_exists:
-        sigma_sq_phot = galaxy.photometry[:, 2] ** 2
+        sigma_sq_phot = np.asarray(galaxy.photometry[:, 2], dtype=np.float64) ** 2
         K_phot = -0.5 * np.sum(np.log(2.0 * np.pi * sigma_sq_phot))
         inv_sigma_sq_phot = 1.0 / sigma_sq_phot
     else:
@@ -531,23 +592,26 @@ def fit_single(
         param2d = param_samples[:, z_lo:z_hi]
         derived_slice = derived_atlas[z_lo:z_hi] if derived_atlas is not None else None
 
-    obs_flux = np.ascontiguousarray(galaxy.photometry[:, 1], dtype=atlas_slice.dtype)
-    obs_inv_var = np.ascontiguousarray(inv_sigma_sq_phot, dtype=atlas_slice.dtype)
+    obs_flux = np.ascontiguousarray(galaxy.photometry[:, 1], dtype=np.float64)
+    obs_inv_var = np.ascontiguousarray(inv_sigma_sq_phot, dtype=np.float64)
     scaling, chisq_arr = calc_scaling_and_chisq(atlas_slice, obs_flux, obs_inv_var)
 
-    map_idx = int(np.argmin(chisq_arr))
-    chisq_min = chisq_arr[map_idx]
-    lnz = K_phot - 0.5 * chisq_min
-
-    shift_chisq = chisq_arr - chisq_min
-    # Anything above delta chi2 > 700 underflows to 0 even in float64
-    valid_idx = np.flatnonzero(np.isfinite(shift_chisq) & (shift_chisq < 700.0))
+    pos_mask = (scaling > 0.0) & np.isfinite(scaling) & np.isfinite(chisq_arr)
+    chisq_min = float(np.min(chisq_arr, where=pos_mask, initial=np.inf))
 
     n_params = param2d.shape[0]
-    if valid_idx.size > 0:
+    if np.isfinite(chisq_min):
+        lnz = K_phot - 0.5 * chisq_min
+        shift_chisq = chisq_arr - chisq_min
+        # Anything above delta chi2 > 700 underflows to 0 even in float64
+        valid_idx = np.flatnonzero(pos_mask & (shift_chisq < 700.0))
         unnorm_weights = np.exp(-0.5 * shift_chisq[valid_idx])
-        weight_sum = np.sum(unnorm_weights)
+        weight_sum = float(np.sum(unnorm_weights))
     else:
+        finite_chisq = np.isfinite(chisq_arr)
+        fallback_min = float(np.min(chisq_arr, where=finite_chisq, initial=np.inf))
+        lnz = K_phot - 0.5 * fallback_min if np.isfinite(fallback_min) else np.nan
+        valid_idx = np.empty(0, dtype=np.intp)
         weight_sum = 0.0
 
     derived_samples: dict[str, NDArray[np.float64]] | None = None
@@ -635,6 +699,8 @@ def fit_object(
     param_samples: NDArray[np.floating] | None = None,
     derived_atlas: NDArray[np.floating] | None = None,
     spec_gen: BagpipesSpecGenerator | None = None,
+    phot_units: str = "mujy",
+    atlas_phot_units: str = "ergscma",
 ) -> dict:
     """
     Fit a single object from the catalogue.
@@ -660,8 +726,8 @@ def fit_object(
         array with a column of wavelengths in Angstroms, a column of
         fluxes in erg/s/cm^2/A and a column of flux errors in the same
         units. Photometry should come second and be an array with a
-        column of fluxes in microjanskys and a column of flux errors
-        in the same units. By default ``None``.
+        column of fluxes in ``phot_units`` (microjanskys by default) and
+        a column of flux errors in the same units. By default ``None``.
     posterior_parent_path : Path, optional
         The output directory for the posterior ``*.h5`` files. By default
         ``None``.
@@ -746,6 +812,15 @@ def fit_object(
         Pre-initialised spectrum generator used when fallback SFH or full
         SED evaluation is needed. If ``None`` (default), the worker global
         ``worker_spec_gen`` is used or lazily created.
+    phot_units : str, optional
+        Units of the observed photometry returned by ``load_data``
+        (``"mujy"`` or ``"ergscma"``). By default ``"mujy"``.
+    atlas_phot_units : str, optional
+        Photometry units stored in ``model_atlas`` (``"ergscma"`` or
+        ``"mujy"``). Used as ``out_units`` when loading observed
+        photometry, as ``phot_units`` when constructing a fallback
+        `BagpipesSpecGenerator`, and verified for consistency in
+        `fit_single`. By default ``"ergscma"``.
 
     Returns
     -------
@@ -760,6 +835,8 @@ def fit_object(
         photometry_exists=photometry_exists,
         load_indices=load_indices,
         index_list=index_list,
+        phot_units=phot_units,
+        out_units=atlas_phot_units,
     )
 
     posterior_path = posterior_parent_path / f"{ID}.h5"
@@ -783,6 +860,7 @@ def fit_object(
             param_samples=param_samples,
             derived_atlas=derived_atlas,
             return_derived=True,
+            atlas_phot_units=atlas_phot_units,
         )
 
         if fit_instructions_str is None:
@@ -827,7 +905,7 @@ def fit_object(
                 active_spec_gen = BagpipesSpecGenerator(
                     fit_instructions=fit_instructions,
                     filt_list=filt_list,
-                    phot_units="ergscma",
+                    phot_units=atlas_phot_units,
                 )
             if spec_gen is None and not vary_filt_list:
                 worker_spec_gen = active_spec_gen
@@ -905,6 +983,8 @@ def _fit_object_task(task: tuple) -> dict:
         eff_wavs=cfg["eff_wavs"],
         z_param_idx=cfg["z_param_idx"],
         massformed_idxs=cfg["massformed_idxs"],
+        phot_units=cfg["phot_units"],
+        atlas_phot_units=cfg["atlas_phot_units"],
     )
 
 
@@ -935,11 +1015,12 @@ class AtlasFitter:
         If ``True``, then any existing posterior distributions and output
         catalogues will be overwritten. By default ``False``.
     atlas_dtype : dtype_like, optional
-        Target floating-point dtype for the in-memory ``model_atlas`` passed
-        to ``calc_scaling_and_chisq``. By default ``np.float64`` so that
-        ``float32`` atlases on disk are safely upcast before squaring
-        ``ergscma`` fluxes (~1e-20). Pass ``None`` to keep the on-disk dtype
-        unchanged.
+        Target floating-point dtype (``np.float32`` or ``np.float64``) for
+        the in-memory ``model_atlas`` passed to ``calc_scaling_and_chisq``.
+        The Cython kernels natively accept both ``float32`` and ``float64``
+        model arrays while accumulating in ``float64``. By default
+        ``np.float64``. Pass ``None`` to keep on-disk ``float32``/``float64``
+        dtypes unchanged (other floating dtypes are upcast to ``np.float64``).
     """
 
     def __init__(
@@ -951,6 +1032,15 @@ class AtlasFitter:
         overwrite: bool = False,
         atlas_dtype: DTypeLike | None = np.float64,
     ):
+        if atlas_dtype is not None and np.dtype(atlas_dtype) not in (
+            np.dtype(np.float32),
+            np.dtype(np.float64),
+        ):
+            raise ValueError(
+                f"Unsupported atlas_dtype {atlas_dtype!r}. "
+                "Expected np.float32, np.float64, or None."
+            )
+
         self.smm: SharedMemoryManager | None = None
         self._process_pool: multiprocessing.pool.Pool | None = None
         self.shm_model_atlas = None
@@ -965,6 +1055,7 @@ class AtlasFitter:
         self.fit_instructions = deepcopy(fit_instructions)
         self.n_posterior = 500
         self._atlas_dtype = atlas_dtype
+        self.atlas_phot_units: str = "ergscma"
 
         self.seed = seed
         self.rng = np.random.default_rng(seed=seed)
@@ -1232,7 +1323,8 @@ class AtlasFitter:
         ------
         ValueError
             If the fit instructions stored in the atlas file do not match
-            ``self.fit_instructions``.
+            ``self.fit_instructions``, or if the atlas's stored
+            ``phot_units`` is not ``"ergscma"`` or ``"mujy"``.
         """
         with h5py.File(atlas_path, "r") as file:
             fit_info_str = file.attrs["fit_instructions"]
@@ -1253,6 +1345,13 @@ class AtlasFitter:
                 raise ValueError(f"Fit instructions do not match:\n{err_text}")
 
             self.model_kwargs = parse_fit_instructions(file.attrs["model_kwargs"])
+            atlas_phot_units = self.model_kwargs.get("phot_units", "ergscma")
+            if atlas_phot_units not in _VALID_PHOT_UNITS:
+                raise ValueError(
+                    f"Unsupported atlas phot_units {atlas_phot_units!r}. "
+                    f"Expected one of {_VALID_PHOT_UNITS}."
+                )
+            self.atlas_phot_units = atlas_phot_units
 
             prefiltered = bool(file.attrs.get("prefiltered", False))
             presorted_z = bool(file.attrs.get("presorted_redshift", False))
@@ -1310,10 +1409,12 @@ class AtlasFitter:
             if derived_atlas is not None:
                 derived_atlas = np.ascontiguousarray(derived_atlas[z_order])
 
-        if self._atlas_dtype is not None and model_atlas.dtype != np.dtype(
-            self._atlas_dtype
-        ):
-            model_atlas = np.ascontiguousarray(model_atlas, dtype=self._atlas_dtype)
+        if self._atlas_dtype is not None:
+            target_dtype = np.dtype(self._atlas_dtype)
+            if model_atlas.dtype != target_dtype:
+                model_atlas = np.ascontiguousarray(model_atlas, dtype=target_dtype)
+        elif model_atlas.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+            model_atlas = np.ascontiguousarray(model_atlas, dtype=np.float64)
 
         self.shared_model_atlas = model_atlas
         self.shared_param_samples = param_samples
@@ -1397,6 +1498,7 @@ class AtlasFitter:
         index_list: list | None = None,
         parallel: int = 0,
         min_uncertainties: dict | None = None,
+        phot_units: str = "mujy",
     ):
         """
         Fit a catalogue of sources using the model grid.
@@ -1411,8 +1513,8 @@ class AtlasFitter:
             be an array with a column of wavelengths in Angstroms, a column
             of fluxes in erg/s/cm^2/A and a column of flux errors in the
             same units. Photometry should come second and be an array with
-            a column of fluxes in microjanskys and a column of flux errors
-            in the same units.
+            a column of fluxes in ``phot_units`` (microjanskys by default)
+            and a column of flux errors in the same units.
         spectrum_exists : bool, optional
             If the objects do not have spectroscopic data, set this to
             ``False``. In this case, ``load_data()`` should only return
@@ -1477,7 +1579,20 @@ class AtlasFitter:
             as keys, and the standard deviation of the additional
             uncertainty. If ``None`` (default), the posterior samples will
             not be modified (see ``default_min_errs`` for suggested values).
+        phot_units : str, optional
+            Units of the observed photometry returned by ``load_data``
+            (``"mujy"`` or ``"ergscma"``). By default ``"mujy"``.
+
+        Raises
+        ------
+        ValueError
+            If ``phot_units`` is not ``"ergscma"`` or ``"mujy"``.
         """
+        if phot_units not in _VALID_PHOT_UNITS:
+            raise ValueError(
+                f"Unsupported phot_units {phot_units!r}. "
+                f"Expected one of {_VALID_PHOT_UNITS}."
+            )
         self.IDs = np.array(IDs).astype(str)
         self.load_data = load_data
         self.spectrum_exists = spectrum_exists
@@ -1592,6 +1707,8 @@ class AtlasFitter:
                     param_samples=self.shared_param_samples,
                     derived_atlas=self.shared_derived_atlas,
                     spec_gen=local_spec_gen,
+                    phot_units=phot_units,
+                    atlas_phot_units=self.atlas_phot_units,
                 )
                 for obj_id, fl, z_val in tqdm(
                     zip(self.IDs, filt_iter, z_iter), total=self.n_objects
@@ -1621,6 +1738,8 @@ class AtlasFitter:
                 "eff_wavs": eff_wavs,
                 "z_param_idx": self._z_param_idx,
                 "massformed_idxs": self._massformed_idxs,
+                "phot_units": phot_units,
+                "atlas_phot_units": self.atlas_phot_units,
             }
 
             self.initialise_process_pool(n_proc, worker_cfg=worker_cfg)

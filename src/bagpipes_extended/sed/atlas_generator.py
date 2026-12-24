@@ -23,7 +23,7 @@ from bagpipes.fitting.prior import prior
 from numpy.typing import ArrayLike, DTypeLike
 from tqdm import tqdm
 
-from bagpipes_extended.sed import _SFH_DERIVED_VARS
+from bagpipes_extended.sed import _SFH_DERIVED_VARS, _VALID_PHOT_UNITS
 from bagpipes_extended.sed.specgen import BagpipesSpecGenerator
 
 __all__ = ["AtlasGenerator"]
@@ -218,9 +218,9 @@ class AtlasGenerator:
         is “ergscma” for ergs per second per centimetre squared per
         angstrom, but it can also be set to “mujy” for microjanskys.
     phot_units : str, optional
-        The units of the input photometry, which defaults to microjanskys,
-        ``"mujy"``. The photometry will be converted to ``"ergscma"`` by
-        default within the class (see ``out_units``).
+        The output units of the generated model photometry: ``"ergscma"``
+        (default) for ergs per second per centimetre squared per angstrom,
+        or ``"mujy"`` for microjanskys.
     index_list : list | None, optional
         A list of ``dict`` containing definitions for spectral indices,
         by default ``None``.
@@ -273,9 +273,15 @@ class AtlasGenerator:
         filt_list: list | None = None,
         spec_wavs: ArrayLike | None = None,
         spec_units: str = "ergscma",
-        phot_units: str = "mujy",
+        phot_units: str = "ergscma",
         index_list: str | None = None,
     ):
+        if phot_units not in _VALID_PHOT_UNITS:
+            raise ValueError(
+                f"Unsupported phot_units {phot_units!r}. "
+                f"Expected one of {_VALID_PHOT_UNITS}."
+            )
+
         self.smm: SharedMemoryManager | None = None
         self._process_pool: multiprocessing.pool.Pool | None = None
         self.shm_init_params = None
