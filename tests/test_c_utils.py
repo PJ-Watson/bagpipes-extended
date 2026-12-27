@@ -81,7 +81,12 @@ def numpy_calc_scaling(
     # Compute denominator: models^2 * inv_sig_sq summed over axis 1
     denom = np.sum((models**2) * inv_sig_sq, axis=1)
 
-    return num / denom
+    return np.divide(
+        num,
+        denom,
+        out=np.zeros_like(num, dtype=np.float64),
+        where=denom > 0.0,
+    )
 
 
 def numpy_calc_scaling_and_chisq(
