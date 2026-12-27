@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from bagpipes.fitting.prior import prior
 
-from bagpipes_extended.sed import _SFH_DERIVED_VARS
+from bagpipes_extended.sed import _SFH_DERIVED_VARS, _get_smm_context
 from bagpipes_extended.sed import atlas_generator as atlas_gen_mod
 from bagpipes_extended.sed.atlas_generator import (
     AtlasGenerator,
@@ -1016,7 +1016,7 @@ class TestWorkerHelpers:
         n_derived = len(_SFH_DERIVED_VARS)
         itemsize = np.dtype(float).itemsize
 
-        with SharedMemoryManager() as smm:
+        with SharedMemoryManager(ctx=_get_smm_context()) as smm:
             shm_params = smm.SharedMemory(size=n_samples * n_sampled * itemsize)
             shm_model = smm.SharedMemory(size=n_samples * n_output * itemsize)
             shm_derived = smm.SharedMemory(size=n_samples * n_derived * itemsize)

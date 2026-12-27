@@ -26,6 +26,7 @@ from tqdm import tqdm
 from bagpipes_extended.sed import (
     _SFH_DERIVED_VARS,
     _VALID_PHOT_UNITS,
+    _get_smm_context,
     _process_fit_instructions,
 )
 from bagpipes_extended.sed.specgen import BagpipesSpecGenerator
@@ -633,7 +634,7 @@ class AtlasGenerator:
         self._check_memory(n_samples, n_output, n_derived)
 
         if self.smm is None:
-            self.smm = SharedMemoryManager()
+            self.smm = SharedMemoryManager(ctx=_get_smm_context())
             self.smm.start()
 
         itemsize = np.dtype(float).itemsize

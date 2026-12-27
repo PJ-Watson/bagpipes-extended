@@ -38,6 +38,7 @@ from bagpipes_extended.sed import (
     _SFH_DERIVED_SET,
     _SFH_DERIVED_VARS,
     _VALID_PHOT_UNITS,
+    _get_smm_context,
     _process_fit_instructions,
 )
 from bagpipes_extended.sed.specgen import (
@@ -1501,7 +1502,7 @@ class AtlasFitter:
             return
 
         if self.smm is None:
-            self.smm = SharedMemoryManager()
+            self.smm = SharedMemoryManager(ctx=_get_smm_context())
             self.smm.start()
 
         model_atlas = self.shared_model_atlas

@@ -2,6 +2,8 @@
 A subpackage for spatially-resolved SED fitting.
 """
 
+import multiprocessing
+
 _SFH_DERIVED_VARS = (
     "stellar_mass",
     "formed_mass",
@@ -16,6 +18,26 @@ _SFH_DERIVED_SET = set(_SFH_DERIVED_VARS)
 _DERIVED_VAR_TO_IDX = {name: i for i, name in enumerate(_SFH_DERIVED_VARS)}
 
 _VALID_PHOT_UNITS = ("ergscma", "mujy")
+
+
+def _get_smm_context() -> multiprocessing.context.BaseContext:
+    """
+    Return a non-``fork`` multiprocessing context for `SharedMemoryManager`.
+
+    Avoids Python 3.13 ``DeprecationWarning`` when starting a manager
+    process after NumPy/BLAS or `bagpipes` have spawned worker threads.
+
+    Returns
+    -------
+    multiprocessing.context.BaseContext
+        A ``forkserver`` context when available, otherwise ``spawn``.
+    """
+    method = (
+        "forkserver"
+        if "forkserver" in multiprocessing.get_all_start_methods()
+        else "spawn"
+    )
+    return multiprocessing.get_context(method)
 
 
 def _process_fit_instructions(

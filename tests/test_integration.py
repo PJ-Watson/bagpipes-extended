@@ -15,6 +15,12 @@ from bagpipes_extended.sed import _SFH_DERIVED_VARS
 from bagpipes_extended.sed.atlas_fitter import AtlasFitter
 from bagpipes_extended.sed.atlas_generator import AtlasGenerator
 
+# Upstream bagpipes FITS catalogues use '#ID' as the object identifier column.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:It is strongly recommended that column names"
+    ":astropy.io.fits.verify.VerifyWarning"
+)
+
 
 def _write_tophat(path: Path, wav_lo: float, wav_hi: float) -> str:
     """
