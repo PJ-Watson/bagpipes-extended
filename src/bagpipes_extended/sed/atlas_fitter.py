@@ -1255,21 +1255,14 @@ def fit_object(
             samples["chisq_phot"] = results["chisq_phot"]
     else:
         # Fallback: evaluate SFH / full SED on deduplicated posterior samples
-        active_spec_gen = spec_gen if spec_gen is not None else worker_spec_gen
-        if active_spec_gen is None or vary_filt_list:
-            model_kwargs = _worker_cfg.get("model_kwargs")
-            if model_kwargs is not None and not vary_filt_list:
-                active_spec_gen = BagpipesSpecGenerator(
-                    fit_instructions=fit_instructions, **model_kwargs
-                )
-            else:
-                active_spec_gen = BagpipesSpecGenerator(
-                    fit_instructions=fit_instructions,
-                    filt_list=filt_list,
-                    phot_units=atlas_phot_units,
-                )
-            if spec_gen is None and not vary_filt_list:
-                worker_spec_gen = active_spec_gen
+        if spec_gen is not None and not vary_filt_list:
+            active_spec_gen = spec_gen
+        else:
+            active_spec_gen = BagpipesSpecGenerator(
+                fit_instructions=fit_instructions,
+                filt_list=filt_list,
+                phot_units=atlas_phot_units,
+            )
 
         samples = _compute_posterior_derived(
             spec_gen=active_spec_gen,
@@ -1318,8 +1311,25 @@ def _fit_object_task(task: tuple) -> dict:
     dict
         The row data for the results table.
     """
+    global worker_spec_gen
     ID, filt_list, z = task
     cfg = _worker_cfg
+    task_spec_gen: BagpipesSpecGenerator | None = None
+    if not cfg["vary_filt_list"]:
+        if worker_spec_gen is None:
+            model_kwargs = cfg.get("model_kwargs")
+            if model_kwargs is not None:
+                worker_spec_gen = BagpipesSpecGenerator(
+                    fit_instructions=cfg["fit_instructions"], **model_kwargs
+                )
+            else:
+                worker_spec_gen = BagpipesSpecGenerator(
+                    fit_instructions=cfg["fit_instructions"],
+                    filt_list=cfg["cat_filt_list"],
+                    phot_units=cfg["atlas_cfg"].atlas_phot_units,
+                )
+        task_spec_gen = worker_spec_gen
+
     return fit_object(
         ID=ID,
         atlas_cfg=cfg["atlas_cfg"],
@@ -1342,6 +1352,7 @@ def _fit_object_task(task: tuple) -> dict:
         vary_filt_list=cfg["vary_filt_list"],
         fit_instructions_str=cfg["fit_instructions_str"],
         eff_wavs=cfg["eff_wavs"],
+        spec_gen=task_spec_gen,
         phot_units=cfg["phot_units"],
     )
 
@@ -1380,6 +1391,17 @@ class AtlasFitter:
         ``np.float64``. Pass ``None`` to keep on-disk
         ``float32``/``float64`` dtypes unchanged (other floating dtypes are
         upcast to ``np.float64``).
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``atlas_path`` does not exist.
+    IsADirectoryError
+        If ``atlas_path`` points to a directory rather than an HDF5 file.
+    ValueError
+        If ``atlas_dtype`` is unsupported, if the atlas
+        ``fit_instructions`` or ``massformed_factored`` metadata do not
+        match, or if the stored ``phot_units`` is unsupported.
     """
 
     def __init__(
@@ -1428,9 +1450,14 @@ class AtlasFitter:
         self.full_catalogue = False
         self.photometry_exists = False
 
-        # # If a posterior file already exists load it.
-        if Path(atlas_path).exists():
-            self._load_atlas(atlas_path)
+        atlas_file = Path(atlas_path)
+        if not atlas_file.exists():
+            raise FileNotFoundError(f"Atlas file not found: {atlas_file}")
+        if atlas_file.is_dir():
+            raise IsADirectoryError(
+                f"Expected an HDF5 atlas file, got directory: {atlas_file}"
+            )
+        self._load_atlas(atlas_file)
 
     def __enter__(self) -> Self:
         """
@@ -1908,7 +1935,8 @@ class AtlasFitter:
         posterior_parent_path.mkdir(exist_ok=True, parents=True)
         if self.overwrite:
             for file in posterior_parent_path.iterdir():
-                file.unlink()
+                if file.is_file():
+                    file.unlink()
 
         self._setup_vars()
         col_names = self._setup_colnames()
@@ -1951,13 +1979,8 @@ class AtlasFitter:
 
         # Fast in-process path when n_proc == 1 (no Pool or SharedMemory overhead)
         if n_proc == 1:
-            need_full_sed = self.full_catalogue or any(
-                v in ("UV_colour", "VJ_colour") for v in self.vars
-            )
             local_spec_gen: BagpipesSpecGenerator | None = None
-            if (
-                self.shared_derived_atlas is None or need_full_sed
-            ) and not vary_filt_list:
+            if not vary_filt_list:
                 if self._local_spec_gen is None:
                     self._local_spec_gen = BagpipesSpecGenerator(
                         fit_instructions=self.fit_instructions, **self.model_kwargs

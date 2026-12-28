@@ -91,14 +91,17 @@ class TestAtlasFitterSuite:
         AtlasFitter
             An initialized instance of AtlasFitter with a dummy atlas.
         """
+        atlas_file = tmp_path / "dummy_atlas.h5"
+        atlas_file.touch()
         with patch.object(AtlasFitter, "_load_atlas") as mock_load:
             fitter = AtlasFitter(
                 fit_instructions=sample_fit_instructions,
-                atlas_path=tmp_path / "dummy_atlas.h5",
+                atlas_path=atlas_file,
                 out_path=tmp_path / "output",
                 seed=42,
                 overwrite=True,
             )
+            mock_load.assert_called_once_with(atlas_file)
             return fitter
 
     def test_init_and_parameter_flattening(self, base_fitter: AtlasFitter) -> None:
@@ -185,9 +188,11 @@ class TestAtlasFitterSuite:
         tmp_path : pathlib.Path
             The built-in Pytest temporary directory fixture path.
         """
+        atlas_file = tmp_path / "a.h5"
+        atlas_file.touch()
         with patch.object(AtlasFitter, "_load_atlas"):
             with AtlasFitter(
-                sample_fit_instructions, tmp_path / "a.h5", tmp_path / "out"
+                sample_fit_instructions, atlas_file, tmp_path / "out"
             ) as fitter:
                 fitter._process_pool = MagicMock()
                 fitter.smm = MagicMock()
@@ -1103,3 +1108,427 @@ class TestEvidenceMassBoundsAndFactoring:
         }
         with AtlasGenerator(fi_multi, filt_list=["f1"]) as gen_multi:
             assert gen_multi._factored_mass_idx is None
+
+
+class TestAtlasFitterEdgeCases:
+    """
+    Regression tests for `AtlasFitter` edge cases and worker state handling.
+
+    Covers validation of missing or directory ``atlas_path`` inputs,
+    ``overwrite=True`` preservation of sibling run subdirectories under
+    ``run="."``, resuming existing ``.h5`` posteriors in single-process
+    mode without mutating module globals, and lazy caching of
+    ``worker_spec_gen`` inside `_fit_object_task`.
+    """
+
+    @staticmethod
+    def _write_tophat_filters(tmp_path: Path) -> list[str]:
+        """
+        Create two minimal top-hat filter transmission files.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            Temporary directory in which filter files are created.
+
+        Returns
+        -------
+        list of str
+            Absolute paths to the two filter curve files.
+        """
+        filt_paths: list[str] = []
+        for idx, (lo, hi) in enumerate(((4000.0, 5000.0), (6000.0, 7000.0)), start=1):
+            wavs = np.array([lo - 10.0, lo, hi, hi + 10.0])
+            trans = np.array([0.0, 1.0, 1.0, 0.0])
+            fpath = tmp_path / f"filter_{idx}.txt"
+            np.savetxt(fpath, np.column_stack([wavs, trans]))
+            filt_paths.append(str(fpath))
+        return filt_paths
+
+    @staticmethod
+    def _write_atlas_with_derived(
+        path: Path,
+        fit_instructions: dict[str, Any],
+        filt_list: list[str],
+        model_atlas: NDArray[np.floating],
+        param_dict: dict[str, NDArray[np.floating]],
+        derived_dict: dict[str, NDArray[np.floating]],
+        phot_units: str = "ergscma",
+        massformed_factored: bool = False,
+        massformed_ref: float | None = None,
+        massformed_param: str | None = None,
+    ) -> None:
+        """
+        Write a minimal HDF5 atlas including a ``derived`` group.
+
+        Parameters
+        ----------
+        path : pathlib.Path
+            Destination path for the HDF5 atlas file.
+        fit_instructions : dict
+            Model fit instructions dictionary stored as an HDF5 attribute.
+        filt_list : list of str
+            Filter curve paths stored in ``model_kwargs``.
+        model_atlas : ndarray of float, shape (n_samples, n_bands)
+            Simulated model photometry grid.
+        param_dict : dict of {str: ndarray of float}
+            Sampled parameter datasets stored at the HDF5 root.
+        derived_dict : dict of {str: ndarray of float}
+            Precomputed derived SFH quantities stored under ``derived/``.
+        phot_units : str, optional
+            Photometry units recorded in ``model_kwargs``. By default
+            ``"ergscma"``.
+        massformed_factored : bool, optional
+            Whether a single free ``massformed`` parameter was factored out.
+            By default ``False``.
+        massformed_ref : float, optional
+            Reference ``log10`` mass used when ``massformed_factored=True``.
+            By default ``None``.
+        massformed_param : str, optional
+            Name of the factored ``massformed`` parameter. By default
+            ``None``.
+        """
+        import h5py
+
+        with h5py.File(path, "w") as h5f:
+            h5f.attrs["fit_instructions"] = str(fit_instructions)
+            h5f.attrs["model_kwargs"] = str(
+                {"phot_units": phot_units, "filt_list": filt_list}
+            )
+            h5f.attrs["massformed_factored"] = bool(massformed_factored)
+            h5f.attrs["physical_fraction"] = 1.0
+            if massformed_factored:
+                h5f.attrs["massformed_ref"] = float(massformed_ref)
+                if massformed_param is not None:
+                    h5f.attrs["massformed_param"] = massformed_param
+            for key, arr in param_dict.items():
+                h5f.create_dataset(key, data=arr)
+            h5f.create_dataset("model_atlas", data=model_atlas)
+            derived_grp = h5f.create_group("derived")
+            for key, arr in derived_dict.items():
+                derived_grp.create_dataset(key, data=arr)
+
+    def test_init_missing_and_directory_atlas_path_raise(self, tmp_path: Path) -> None:
+        """
+        Verify ``AtlasFitter`` rejects missing and directory atlas paths.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        fit_instructions = {
+            "redshift": 0.5,
+            "exponential": {"massformed": 9.5, "age": (0.1, 2.0)},
+        }
+
+        missing = tmp_path / "does_not_exist.h5"
+        with pytest.raises(FileNotFoundError, match="Atlas file not found"):
+            AtlasFitter(fit_instructions, missing, tmp_path / "out_missing")
+
+        atlas_dir = tmp_path / "atlas_dir"
+        atlas_dir.mkdir()
+        with pytest.raises(IsADirectoryError, match="got directory"):
+            AtlasFitter(fit_instructions, atlas_dir, tmp_path / "out_dir")
+
+    def test_fit_catalogue_overwrite_default_run_preserves_subdirectories(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify ``overwrite=True`` with ``run="."`` preserves subdirectories.
+
+        Ensures `AtlasFitter.fit_catalogue` removes stale files in the
+        posterior directory without raising ``IsADirectoryError`` or touching
+        sibling run subdirectories.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        from astropy.table import Table
+
+        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+
+        filt_list = self._write_tophat_filters(tmp_path)
+        fit_instructions = {
+            "redshift": 0.5,
+            "exponential": {"massformed": 9.5, "age": (0.1, 2.0)},
+        }
+        atlas = np.array([[1e-18, 2e-18], [2e-18, 1e-18]], dtype=np.float64)
+        param_dict = {"exponential:age": np.array([0.5, 1.5], dtype=np.float64)}
+        derived_dict = {
+            var: np.array([1.0, 2.0], dtype=np.float64) for var in _SFH_DERIVED_VARS
+        }
+
+        atlas_path = tmp_path / "atlas_overwrite.h5"
+        self._write_atlas_with_derived(
+            atlas_path, fit_instructions, filt_list, atlas, param_dict, derived_dict
+        )
+
+        out_path = tmp_path / "out_overwrite"
+        post_root = out_path / "pipes" / "posterior"
+        post_root.mkdir(parents=True)
+        stale_file = post_root / "stale.h5"
+        stale_file.write_bytes(b"stale")
+        sibling_dir = post_root / "other_run"
+        sibling_dir.mkdir()
+        keep_file = sibling_dir / "keep.h5"
+        keep_file.write_bytes(b"keep")
+
+        def _load_data(obj_id: str) -> NDArray[np.float64]:
+            return np.array([[1e-18, 1e-19], [2e-18, 1e-19]], dtype=np.float64)
+
+        with AtlasFitter(
+            fit_instructions,
+            atlas_path,
+            out_path,
+            seed=7,
+            overwrite=True,
+        ) as fitter:
+            fitter.fit_catalogue(
+                IDs=["1"],
+                load_data=_load_data,
+                cat_filt_list=filt_list,
+                n_posterior=10,
+                parallel=0,
+                phot_units="ergscma",
+            )
+
+        assert not stale_file.exists()
+        assert keep_file.exists()
+        assert keep_file.read_bytes() == b"keep"
+        assert (post_root / "1.h5").is_file()
+
+        cat_path = out_path / "..fits"
+        assert cat_path.is_file()
+        cat = Table.read(cat_path)
+        assert list(cat["#ID"]) == ["1"]
+
+    def test_fit_catalogue_resume_existing_h5_single_proc_no_global_leak(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        Verify single-process resume does not fail or leak module globals.
+
+        Runs an initial fit to produce a posterior ``.h5`` file, deletes the
+        catalogue table, resets ``atlas_fitter.worker_spec_gen``, and resumes
+        with a new `AtlasFitter` instance using ``overwrite=False``.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        monkeypatch : pytest.MonkeyPatch
+            Pytest fixture used to reset module-level worker globals.
+        """
+        from astropy.table import Table
+
+        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+        from bagpipes_extended.sed import atlas_fitter as af_mod
+
+        filt_list = self._write_tophat_filters(tmp_path)
+        fit_instructions = {
+            "redshift": 0.5,
+            "exponential": {
+                "age": (0.2, 2.0),
+                "tau": 0.5,
+                "metallicity": 0.5,
+                "massformed": 9.5,
+            },
+            "dust": {"type": "Calzetti", "Av": 0.2},
+        }
+        atlas = np.array([[1e-18, 2e-18], [2e-18, 1e-18]], dtype=np.float64)
+        param_dict = {"exponential:age": np.array([0.5, 1.5], dtype=np.float64)}
+        derived_dict = {
+            var: np.array([9.0, 9.2], dtype=np.float64) for var in _SFH_DERIVED_VARS
+        }
+
+        atlas_path = tmp_path / "atlas_resume.h5"
+        self._write_atlas_with_derived(
+            atlas_path, fit_instructions, filt_list, atlas, param_dict, derived_dict
+        )
+        out_path = tmp_path / "out_resume"
+
+        def _load_data(obj_id: str) -> NDArray[np.float64]:
+            return np.array([[1e-18, 1e-19], [2e-18, 1e-19]], dtype=np.float64)
+
+        with AtlasFitter(
+            fit_instructions,
+            atlas_path,
+            out_path,
+            seed=11,
+            overwrite=True,
+        ) as fitter1:
+            fitter1.fit_catalogue(
+                IDs=["1"],
+                load_data=_load_data,
+                cat_filt_list=filt_list,
+                run="resume_run",
+                n_posterior=10,
+                full_catalogue=False,
+                parallel=0,
+                phot_units="ergscma",
+            )
+
+        cat_path = out_path / "resume_run.fits"
+        assert cat_path.is_file()
+        cat_path.unlink()
+        monkeypatch.setattr(af_mod, "worker_spec_gen", None)
+
+        with AtlasFitter(
+            fit_instructions,
+            atlas_path,
+            out_path,
+            seed=11,
+            overwrite=False,
+        ) as fitter2:
+            fitter2.fit_catalogue(
+                IDs=["1"],
+                load_data=_load_data,
+                cat_filt_list=filt_list,
+                run="resume_run",
+                n_posterior=10,
+                full_catalogue=False,
+                parallel=0,
+                phot_units="ergscma",
+            )
+            assert fitter2._local_spec_gen is not None
+            assert af_mod.worker_spec_gen is None
+
+        cat = Table.read(cat_path)
+        assert len(cat) == 1
+        assert np.isfinite(cat["stellar_mass_50"][0])
+        assert np.isfinite(cat["sfr_50"][0])
+
+    def test_fit_object_direct_resume_and_worker_task_caching(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        Verify direct ``fit_object`` resume and ``_fit_object_task`` caching.
+
+        Checks that calling `fit_object` directly with ``spec_gen=None`` on
+        an existing posterior ``.h5`` file does not raise
+        ``UnboundLocalError`` or populate ``worker_spec_gen``, and that
+        `_fit_object_task` lazily caches ``worker_spec_gen`` once for fixed
+        filter lists while passing ``spec_gen=None`` when
+        ``vary_filt_list=True``.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        monkeypatch : pytest.MonkeyPatch
+            Pytest fixture used to isolate module-level worker globals.
+        """
+        import h5py
+
+        from bagpipes_extended.sed import atlas_fitter as af_mod
+
+        monkeypatch.setattr(af_mod, "worker_spec_gen", None)
+
+        post_dir = tmp_path / "post"
+        post_dir.mkdir()
+        h5_path = post_dir / "obj1.h5"
+        with h5py.File(h5_path, "w") as h5f:
+            h5f.create_dataset("samples2d", data=np.array([[1.0], [1.2], [1.4]]))
+            h5f.create_dataset("lnz", data=5.0)
+            h5f.create_dataset("lnz_err", data=0.1)
+
+        atlas_cfg = _AtlasConfig(
+            params=("redshift",),
+            sampled_params=("redshift",),
+            z_sampled_idx=0,
+        )
+        with (
+            patch("bagpipes.galaxy"),
+            patch(
+                "bagpipes_extended.sed.atlas_fitter.BagpipesSpecGenerator"
+            ) as mock_sg,
+            patch(
+                "bagpipes_extended.sed.atlas_fitter._compute_posterior_derived",
+                return_value={"redshift": np.array([1.0, 1.2, 1.4])},
+            ),
+        ):
+            row = fit_object(
+                ID="obj1",
+                atlas_cfg=atlas_cfg,
+                filt_list=["f1"],
+                z=1.2,
+                load_data=MagicMock(),
+                posterior_parent_path=post_dir,
+                out_path=tmp_path,
+                fit_instructions={"redshift": (0.5, 2.0)},
+                vars=["redshift"],
+                spec_gen=None,
+            )
+
+        assert row["#ID"] == "obj1"
+        assert row["redshift_50"] == 1.2
+        mock_sg.assert_called_once()
+        assert af_mod.worker_spec_gen is None
+
+        # Fixed filter list: _fit_object_task lazily caches worker_spec_gen once
+        base_cfg = {
+            "atlas_cfg": atlas_cfg,
+            "load_data": MagicMock(),
+            "posterior_parent_path": post_dir,
+            "out_path": tmp_path,
+            "spectrum_exists": False,
+            "photometry_exists": True,
+            "load_indices": None,
+            "index_list": None,
+            "redshift_range": 0.01,
+            "fit_instructions": {"redshift": (0.5, 2.0)},
+            "model_kwargs": {"filt_list": ["f1"], "phot_units": "ergscma"},
+            "run": ".",
+            "n_posterior": 10,
+            "full_catalogue": False,
+            "vars": ["redshift"],
+            "rng_seed": 42,
+            "vary_filt_list": False,
+            "cat_filt_list": ["f1"],
+            "fit_instructions_str": "{}",
+            "eff_wavs": None,
+            "phot_units": "ergscma",
+        }
+        monkeypatch.setattr(af_mod, "_worker_cfg", base_cfg)
+        monkeypatch.setattr(af_mod, "worker_spec_gen", None)
+
+        with (
+            patch(
+                "bagpipes_extended.sed.atlas_fitter.BagpipesSpecGenerator"
+            ) as mock_sg,
+            patch("bagpipes_extended.sed.atlas_fitter.fit_object") as mock_fit_obj,
+        ):
+            sentinel_gen = MagicMock()
+            mock_sg.return_value = sentinel_gen
+
+            af_mod._fit_object_task(("a", None, 1.0))
+            af_mod._fit_object_task(("b", None, 1.1))
+
+            mock_sg.assert_called_once_with(
+                fit_instructions=base_cfg["fit_instructions"],
+                filt_list=["f1"],
+                phot_units="ergscma",
+            )
+            assert af_mod.worker_spec_gen is sentinel_gen
+            assert mock_fit_obj.call_count == 2
+            for call in mock_fit_obj.call_args_list:
+                assert call.kwargs["spec_gen"] is sentinel_gen
+
+        # Variable filter list: _fit_object_task passes spec_gen=None
+        vary_cfg = dict(base_cfg, vary_filt_list=True, cat_filt_list=None)
+        monkeypatch.setattr(af_mod, "_worker_cfg", vary_cfg)
+        monkeypatch.setattr(af_mod, "worker_spec_gen", None)
+
+        with (
+            patch(
+                "bagpipes_extended.sed.atlas_fitter.BagpipesSpecGenerator"
+            ) as mock_sg,
+            patch("bagpipes_extended.sed.atlas_fitter.fit_object") as mock_fit_obj,
+        ):
+            af_mod._fit_object_task(("c", ["f2"], 1.2))
+            mock_sg.assert_not_called()
+            assert af_mod.worker_spec_gen is None
+            assert mock_fit_obj.call_args.kwargs["spec_gen"] is None
