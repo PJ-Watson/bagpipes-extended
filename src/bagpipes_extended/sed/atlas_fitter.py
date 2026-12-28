@@ -9,7 +9,9 @@ clarity, and any use of this module should cite
 
 import atexit
 import multiprocessing
+import os
 import zlib
+from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import repeat
@@ -167,6 +169,36 @@ class _FastPhotGalaxy:
         self.spectrum_exists = False
         self.index_list = None
         self.out_units = out_units
+
+
+def _normalise_filt_path(path: PathLike | str) -> str:
+    """
+    Normalise a filter curve path for reliable matching.
+
+    Parameters
+    ----------
+    path : str or os.PathLike
+        Path to a filter curve file.
+
+    Returns
+    -------
+    str
+        Resolved absolute path when the file exists on disk, otherwise a
+        normalised path string.
+
+    Raises
+    ------
+    ValueError
+        If ``path`` is not a ``str`` or ``os.PathLike`` object.
+    """
+    if not isinstance(path, (str, PathLike)):
+        raise ValueError(
+            f"Expected filter path to be a str or PathLike, got {type(path).__name__}."
+        )
+    p = Path(path)
+    if p.exists():
+        return str(p.resolve())
+    return os.path.normpath(str(p))
 
 
 def _load_fast_phot_galaxy(
@@ -816,6 +848,7 @@ def fit_single(
     param_samples: NDArray[np.floating] | None = None,
     derived_atlas: NDArray[np.floating] | None = None,
     return_derived: bool = False,
+    band_indices: Sequence[int] | None = None,
 ) -> dict | tuple[dict, dict[str, NDArray[np.float64]] | None]:
     """
     Fit a single `bagpipes.galaxy` (or `_FastPhotGalaxy`) object.
@@ -852,6 +885,11 @@ def fit_single(
         If ``True``, return ``(results, derived_samples)`` where
         ``derived_samples`` is a dict of scaled SFH derived quantities (or
         ``None`` if ``derived_atlas`` is unavailable). By default ``False``.
+    band_indices : sequence of int, optional
+        Indices mapping each observed band in ``galaxy.photometry`` to its
+        corresponding column in ``model_atlas``. When ``None`` (default),
+        ``galaxy.photometry`` must match all columns of ``model_atlas`` in
+        order.
 
     Returns
     -------
@@ -867,9 +905,10 @@ def fit_single(
     ------
     ValueError
         If ``galaxy`` does not contain photometric data, if photometry
-        units do not match ``atlas_cfg.atlas_phot_units``, if ``z_range``
-        is not covered by the model atlas, or if no atlas samples fall
-        within ``z_range``.
+        units do not match ``atlas_cfg.atlas_phot_units``, if the observed
+        band count or ``band_indices`` do not match ``model_atlas``, if
+        ``z_range`` is not covered by the model atlas, or if no atlas
+        samples fall within ``z_range``.
     """
     rng = np.random.default_rng(seed=rng_seed)
 
@@ -911,8 +950,35 @@ def fit_single(
         param2d = param_samples[:, z_lo:z_hi]
         derived_slice = derived_atlas[z_lo:z_hi] if derived_atlas is not None else None
 
-    obs_flux = np.ascontiguousarray(galaxy.photometry[:, 1], dtype=np.float64)
-    obs_inv_var = np.ascontiguousarray(inv_sigma_sq_phot, dtype=np.float64)
+    n_obs_bands = int(galaxy.photometry.shape[0])
+    n_atlas_bands = int(atlas_slice.shape[1])
+    if band_indices is None:
+        if n_obs_bands != n_atlas_bands:
+            raise ValueError(
+                f"Photometry band count mismatch: galaxy has {n_obs_bands} bands, "
+                f"but model atlas has {n_atlas_bands} bands."
+            )
+        obs_flux = np.ascontiguousarray(galaxy.photometry[:, 1], dtype=np.float64)
+        obs_inv_var = np.ascontiguousarray(inv_sigma_sq_phot, dtype=np.float64)
+    else:
+        idx_arr = np.asarray(band_indices, dtype=np.intp)
+        if idx_arr.ndim != 1 or idx_arr.size == 0:
+            raise ValueError(
+                "`band_indices` must be a non-empty 1D sequence of integer indices."
+            )
+        if idx_arr.size != n_obs_bands:
+            raise ValueError(
+                f"`band_indices` length ({idx_arr.size}) does not match "
+                f"galaxy photometry band count ({n_obs_bands})."
+            )
+        if np.any(idx_arr < 0) or np.any(idx_arr >= n_atlas_bands):
+            raise ValueError(f"`band_indices` values must lie in [0, {n_atlas_bands}).")
+        if np.unique(idx_arr).size != idx_arr.size:
+            raise ValueError("`band_indices` must not contain duplicate indices.")
+        obs_flux = np.zeros(n_atlas_bands, dtype=np.float64)
+        obs_inv_var = np.zeros(n_atlas_bands, dtype=np.float64)
+        obs_flux[idx_arr] = galaxy.photometry[:, 1]
+        obs_inv_var[idx_arr] = inv_sigma_sq_phot
     n_slice = int(atlas_slice.shape[0])
     n_params = len(atlas_cfg.params)
 
@@ -1102,6 +1168,7 @@ def fit_object(
     derived_atlas: NDArray[np.floating] | None = None,
     spec_gen: BagpipesSpecGenerator | None = None,
     phot_units: str = "mujy",
+    band_indices: Sequence[int] | None = None,
 ) -> dict:
     """
     Fit a single object from the catalogue.
@@ -1182,6 +1249,9 @@ def fit_object(
     phot_units : str, optional
         Units of the observed photometry returned by ``load_data``
         (``"mujy"`` or ``"ergscma"``). By default ``"mujy"``.
+    band_indices : sequence of int, optional
+        Indices mapping each observed band in ``filt_list`` to its
+        corresponding column in ``model_atlas``. By default ``None``.
 
     Returns
     -------
@@ -1222,6 +1292,7 @@ def fit_object(
             param_samples=param_samples,
             derived_atlas=derived_atlas,
             return_derived=True,
+            band_indices=band_indices,
         )
 
         if fit_instructions_str is None:
@@ -1303,8 +1374,9 @@ def _fit_object_task(task: tuple) -> dict:
     Parameters
     ----------
     task : tuple
-        A 3-tuple of ``(ID, filt_list, z)`` containing the galaxy
-        identifier, optional per-object filter list, and central redshift.
+        A 4-tuple of ``(ID, filt_list, z, band_indices)`` containing the
+        galaxy identifier, optional per-object filter list, central
+        redshift, and optional atlas band-index mapping.
 
     Returns
     -------
@@ -1312,8 +1384,8 @@ def _fit_object_task(task: tuple) -> dict:
         The row data for the results table.
     """
     global worker_spec_gen
-    ID, filt_list, z = task
     cfg = _worker_cfg
+    ID, filt_list, z, band_indices = task
     task_spec_gen: BagpipesSpecGenerator | None = None
     if not cfg["vary_filt_list"]:
         if worker_spec_gen is None:
@@ -1354,6 +1426,7 @@ def _fit_object_task(task: tuple) -> dict:
         eff_wavs=cfg["eff_wavs"],
         spec_gen=task_spec_gen,
         phot_units=cfg["phot_units"],
+        band_indices=band_indices,
     )
 
 
@@ -1437,6 +1510,8 @@ class AtlasFitter:
         self.n_posterior = 500
         self._atlas_dtype = atlas_dtype
         self.atlas_phot_units: str = "ergscma"
+        self.atlas_filt_list: tuple[str, ...] | None = None
+        self._atlas_filt_lookup: dict[str, int] | None = None
         self.physical_fraction: float = 1.0
         self._atlas_cfg: _AtlasConfig | None = None
 
@@ -1679,8 +1754,9 @@ class AtlasFitter:
         ValueError
             If the fit instructions stored in the atlas file do not match
             ``self.fit_instructions``, if the stored ``phot_units`` is
-            unsupported, or if ``massformed_factored`` does not match the
-            model configuration.
+            unsupported, if ``massformed_factored`` does not match the
+            model configuration, or if the stored ``filt_list`` contains
+            duplicates or does not match the atlas band count.
         """
         with h5py.File(atlas_path, "r") as file:
             fit_info_str = file.attrs["fit_instructions"]
@@ -1747,6 +1823,25 @@ class AtlasFitter:
         self.shared_derived_atlas = derived_atlas
         self.n_samples = model_atlas.shape[0]
 
+        raw_filt_list = self.model_kwargs.get("filt_list")
+        if raw_filt_list is not None:
+            atlas_filt_list = tuple(str(f) for f in raw_filt_list)
+            if len(atlas_filt_list) != model_atlas.shape[1]:
+                raise ValueError(
+                    f"Atlas `filt_list` length ({len(atlas_filt_list)}) does not match "
+                    f"`model_atlas` band count ({model_atlas.shape[1]})."
+                )
+            atlas_filt_lookup = {
+                _normalise_filt_path(f): idx for idx, f in enumerate(atlas_filt_list)
+            }
+            if len(atlas_filt_lookup) != len(atlas_filt_list):
+                raise ValueError("Atlas `filt_list` contains duplicate filter entries.")
+            self.atlas_filt_list = atlas_filt_list
+            self._atlas_filt_lookup = atlas_filt_lookup
+        else:
+            self.atlas_filt_list = None
+            self._atlas_filt_lookup = None
+
         if self._scale_models:
             mf_idx = self._massformed_idx
             mf_limits: tuple[float, float] | None = tuple(self.limits[mf_idx])
@@ -1770,6 +1865,105 @@ class AtlasFitter:
             physical_fraction=self.physical_fraction,
             atlas_phot_units=self.atlas_phot_units,
         )
+
+    def _resolve_single_filt_list(
+        self,
+        filt_list: ArrayLike,
+        context: str = "cat_filt_list",
+        norm_cache: dict[PathLike | str, str] | None = None,
+    ) -> tuple[list[str], tuple[int, ...] | None]:
+        """
+        Validate a filter list against the atlas and map band indices.
+
+        Parameters
+        ----------
+        filt_list : array_like of str or os.PathLike
+            Filter curve paths for a catalogue or individual object.
+        context : str, optional
+            Label used in error messages to identify the offending input.
+            By default ``"cat_filt_list"``.
+        norm_cache : dict, optional
+            Optional cache mapping raw filter paths to normalised path
+            strings to avoid repeated filesystem lookups across objects.
+            By default ``None``.
+
+        Returns
+        -------
+        str_items : list of str
+            Filter paths normalised to ``str``.
+        band_indices : tuple of int or None
+            Indices into the atlas photometry columns corresponding to
+            ``str_items``, or ``None`` when the filter list is an exact
+            ordered match for the full atlas.
+
+        Raises
+        ------
+        ValueError
+            If ``filt_list`` is not a non-empty sequence of valid filter
+            paths, contains duplicate entries, references filters absent
+            from the atlas, or mismatches the atlas band count when the
+            atlas does not record ``filt_list``.
+        """
+        if isinstance(filt_list, (str, bytes, PathLike)):
+            raise ValueError(
+                f"{context} must be a sequence of filter paths, not a single "
+                f"{type(filt_list).__name__}."
+            )
+        try:
+            raw_items = list(filt_list)
+        except TypeError as exc:
+            raise ValueError(f"{context} must be an iterable of filter paths.") from exc
+
+        if not raw_items:
+            raise ValueError(f"{context} must not be empty.")
+
+        str_items: list[str] = []
+        norm_items: list[str] = []
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for item in raw_items:
+            if norm_cache is not None and item in norm_cache:
+                norm = norm_cache[item]
+            else:
+                norm = _normalise_filt_path(item)
+                if norm_cache is not None:
+                    norm_cache[item] = norm
+            str_items.append(str(item))
+            if norm in seen:
+                duplicates.append(str(item))
+            else:
+                seen.add(norm)
+            norm_items.append(norm)
+
+        if duplicates:
+            raise ValueError(
+                f"{context} contains duplicate filter entries: {duplicates}."
+            )
+
+        n_atlas_bands = int(self.shared_model_atlas.shape[1])
+        if self.atlas_filt_list is None or self._atlas_filt_lookup is None:
+            if len(str_items) != n_atlas_bands:
+                raise ValueError(
+                    f"{context} has {len(str_items)} filters, which does not match "
+                    f"the atlas band count ({n_atlas_bands})."
+                )
+            return str_items, None
+
+        missing = [
+            raw
+            for raw, norm in zip(str_items, norm_items)
+            if norm not in self._atlas_filt_lookup
+        ]
+        if missing:
+            raise ValueError(
+                f"{context} contains filter(s) not present in the atlas: {missing}. "
+                f"Available atlas filters: {list(self.atlas_filt_list)}."
+            )
+
+        indices = tuple(self._atlas_filt_lookup[norm] for norm in norm_items)
+        if indices == tuple(range(n_atlas_bands)):
+            return str_items, None
+        return str_items, indices
 
     def _setup_vars(self):
         """Set up a list of variables to go in the output catalogue."""
@@ -1849,11 +2043,17 @@ class AtlasFitter:
             ``False``.
         cat_filt_list : array_like, optional
             The ``filt_list``, or a list of ``filt_list`` for the
-            catalogue. By default ``None``.
+            catalogue. Each requested filter must exist in the atlas's
+            stored ``filt_list``. Any subsets and reordered lists are
+            mapped automatically onto the matching atlas columns. When
+            ``None`` and ``vary_filt_list=False``, this defaults to the
+            atlas's stored ``filt_list``. By default ``None``.
         vary_filt_list : bool, optional
             If ``True``, each object has a different filter list, as
             described in ``cat_filt_list``, which must have
-            ``len(cat_filt_list) == len(IDs)``. By default ``False``.
+            ``len(cat_filt_list) == len(IDs)`` and contain only subsets
+            (in any order) of the atlas's stored ``filt_list``. By default
+            ``False``.
         redshifts : array_like of float, optional
             A list of values of redshift for each object to be fixed to.
             By default ``None``.
@@ -1902,22 +2102,74 @@ class AtlasFitter:
         Raises
         ------
         ValueError
-            If ``phot_units`` is not ``"ergscma"`` or ``"mujy"``.
+            If ``phot_units`` is not ``"ergscma"`` or ``"mujy"``, if
+            ``photometry_exists`` is ``False``, or if ``cat_filt_list``
+            is missing, malformed, contains duplicates, or references
+            filters absent from the atlas.
         """
         if phot_units not in _VALID_PHOT_UNITS:
             raise ValueError(
                 f"Unsupported phot_units {phot_units!r}. "
                 f"Expected one of {_VALID_PHOT_UNITS}."
             )
+        if not photometry_exists:
+            raise ValueError("Photometric data is required for AtlasFitter.")
+
         self.IDs = np.array(IDs).astype(str)
         self.load_data = load_data
         self.spectrum_exists = spectrum_exists
         self.photometry_exists = photometry_exists
         self.make_plots = make_plots
         if vary_filt_list:
-            assert len(cat_filt_list) == len(
-                self.IDs
-            ), "A variable filter list must have the same number of elements as the list of IDs."
+            if self.atlas_filt_list is None:
+                raise ValueError(
+                    "`vary_filt_list=True` requires an atlas with `filt_list` "
+                    "recorded in `model_kwargs`."
+                )
+            if cat_filt_list is None:
+                raise ValueError(
+                    "`cat_filt_list` must be provided when `vary_filt_list=True`."
+                )
+            if isinstance(cat_filt_list, (str, bytes, PathLike)):
+                raise ValueError(
+                    "`cat_filt_list` must be a sequence of per-object filter lists "
+                    "when `vary_filt_list=True`."
+                )
+            raw_cat_filts = list(cat_filt_list)
+            if len(raw_cat_filts) != len(self.IDs):
+                raise ValueError(
+                    "A variable filter list must have the same number of elements "
+                    "as the list of IDs."
+                )
+            resolved_cat_filt_list: list[list[str]] | None = []
+            per_obj_band_indices: list[tuple[int, ...] | None] | None = []
+            path_norm_cache: dict[PathLike | str, str] = {}
+            for obj_idx, (obj_id, obj_fl) in enumerate(zip(self.IDs, raw_cat_filts)):
+                fl_strs, b_idx = self._resolve_single_filt_list(
+                    obj_fl,
+                    context=f"cat_filt_list[{obj_idx}] (ID={obj_id!r})",
+                    norm_cache=path_norm_cache,
+                )
+                resolved_cat_filt_list.append(fl_strs)
+                per_obj_band_indices.append(b_idx)
+            fixed_filt_list: list[str] | None = None
+            fixed_band_indices: tuple[int, ...] | None = None
+        else:
+            if cat_filt_list is None:
+                if self.atlas_filt_list is None:
+                    raise ValueError(
+                        "`cat_filt_list` must be provided when the atlas does not "
+                        "record `filt_list`."
+                    )
+                fixed_filt_list = list(self.atlas_filt_list)
+                fixed_band_indices = None
+            else:
+                fixed_filt_list, fixed_band_indices = self._resolve_single_filt_list(
+                    cat_filt_list, context="cat_filt_list"
+                )
+            resolved_cat_filt_list = None
+            per_obj_band_indices = None
+
         self.redshifts = redshifts
         self.redshift_range = redshift_range
         self.run = run
@@ -1965,11 +2217,15 @@ class AtlasFitter:
             and not spectrum_exists
             and load_indices is None
             and not vary_filt_list
-            and cat_filt_list is not None
+            and fixed_filt_list is not None
         ):
             eff_wavs = np.asarray(
-                filters.filter_set(cat_filt_list).eff_wavs, dtype=float
+                filters.filter_set(fixed_filt_list).eff_wavs, dtype=float
             )
+
+        spec_gen_model_kwargs = dict(self.model_kwargs)
+        if not vary_filt_list and fixed_filt_list is not None:
+            spec_gen_model_kwargs["filt_list"] = list(fixed_filt_list)
 
         z_iter = (
             self.redshifts
@@ -1981,13 +2237,22 @@ class AtlasFitter:
         if n_proc == 1:
             local_spec_gen: BagpipesSpecGenerator | None = None
             if not vary_filt_list:
-                if self._local_spec_gen is None:
+                if (
+                    self._local_spec_gen is None
+                    or self._local_spec_gen.model_kwargs.get("filt_list")
+                    != spec_gen_model_kwargs.get("filt_list")
+                ):
                     self._local_spec_gen = BagpipesSpecGenerator(
-                        fit_instructions=self.fit_instructions, **self.model_kwargs
+                        fit_instructions=self.fit_instructions, **spec_gen_model_kwargs
                     )
                 local_spec_gen = self._local_spec_gen
 
-            filt_iter = cat_filt_list if vary_filt_list else repeat(cat_filt_list)
+            filt_iter = (
+                resolved_cat_filt_list if vary_filt_list else repeat(fixed_filt_list)
+            )
+            band_idx_iter = (
+                per_obj_band_indices if vary_filt_list else repeat(fixed_band_indices)
+            )
             fit_data = [
                 fit_object(
                     ID=obj_id,
@@ -2016,9 +2281,11 @@ class AtlasFitter:
                     derived_atlas=self.shared_derived_atlas,
                     spec_gen=local_spec_gen,
                     phot_units=phot_units,
+                    band_indices=b_idx,
                 )
-                for obj_id, fl, z_val in tqdm(
-                    zip(self.IDs, filt_iter, z_iter), total=self.n_objects
+                for obj_id, fl, z_val, b_idx in tqdm(
+                    zip(self.IDs, filt_iter, z_iter, band_idx_iter),
+                    total=self.n_objects,
                 )
             ]
         else:
@@ -2034,14 +2301,14 @@ class AtlasFitter:
                 "redshift_range": self.redshift_range,
                 "fit_instructions": self.fit_instructions,
                 "fit_instructions_str": fit_instructions_str,
-                "model_kwargs": self.model_kwargs,
+                "model_kwargs": spec_gen_model_kwargs,
                 "run": self.run,
                 "n_posterior": self.n_posterior,
                 "full_catalogue": self.full_catalogue,
                 "vars": self.vars,
                 "rng_seed": self.seed,
                 "vary_filt_list": vary_filt_list,
-                "cat_filt_list": None if vary_filt_list else cat_filt_list,
+                "cat_filt_list": None if vary_filt_list else fixed_filt_list,
                 "eff_wavs": eff_wavs,
                 "phot_units": phot_units,
             }
@@ -2050,8 +2317,9 @@ class AtlasFitter:
 
             tasks = zip(
                 self.IDs,
-                cat_filt_list if vary_filt_list else repeat(None),
+                resolved_cat_filt_list if vary_filt_list else repeat(None),
                 z_iter,
+                per_obj_band_indices if vary_filt_list else repeat(fixed_band_indices),
             )
             chunksize = max(1, min(32, self.n_objects // (n_proc * 8) or 1))
             fit_data = list(

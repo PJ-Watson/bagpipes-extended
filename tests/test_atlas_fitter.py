@@ -1504,8 +1504,8 @@ class TestAtlasFitterEdgeCases:
             sentinel_gen = MagicMock()
             mock_sg.return_value = sentinel_gen
 
-            af_mod._fit_object_task(("a", None, 1.0))
-            af_mod._fit_object_task(("b", None, 1.1))
+            af_mod._fit_object_task(("a", None, 1.0, None))
+            af_mod._fit_object_task(("b", None, 1.1, None))
 
             mock_sg.assert_called_once_with(
                 fit_instructions=base_cfg["fit_instructions"],
@@ -1528,7 +1528,595 @@ class TestAtlasFitterEdgeCases:
             ) as mock_sg,
             patch("bagpipes_extended.sed.atlas_fitter.fit_object") as mock_fit_obj,
         ):
-            af_mod._fit_object_task(("c", ["f2"], 1.2))
+            af_mod._fit_object_task(("c", ["f2"], 1.2, (1,)))
             mock_sg.assert_not_called()
             assert af_mod.worker_spec_gen is None
             assert mock_fit_obj.call_args.kwargs["spec_gen"] is None
+
+
+class TestFilterListValidation:
+    """
+    Tests for filter-list validation and subset/reordered band mapping.
+
+    Verifies atlas ``filt_list`` metadata checks, upfront validation of
+    ``cat_filt_list`` (including ``vary_filt_list=True`` and
+    ``cat_filt_list=None`` defaults), exact equivalence for subset and
+    reordered filter lists via zero-weight band masking, and
+    ``band_indices`` validation and worker forwarding.
+    """
+
+    @staticmethod
+    def _write_three_tophat_filters(tmp_path: Path) -> list[str]:
+        """
+        Create three minimal non-overlapping top-hat filter files.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            Temporary directory in which filter files are created.
+
+        Returns
+        -------
+        list of str
+            Absolute paths to the three filter curve files.
+        """
+        filt_paths: list[str] = []
+        windows = ((4000.0, 5000.0), (6000.0, 7000.0), (8000.0, 9000.0))
+        for idx, (lo, hi) in enumerate(windows, start=1):
+            wavs = np.array([lo - 10.0, lo, hi, hi + 10.0])
+            trans = np.array([0.0, 1.0, 1.0, 0.0])
+            fpath = tmp_path / f"band_{idx}.txt"
+            np.savetxt(fpath, np.column_stack([wavs, trans]))
+            filt_paths.append(str(fpath))
+        return filt_paths
+
+    @staticmethod
+    def _default_fit_instructions() -> dict[str, Any]:
+        """
+        Return a minimal fixed-mass exponential model specification.
+
+        Returns
+        -------
+        dict
+            Fit instructions with a single free ``exponential:age``
+            parameter.
+        """
+        return {
+            "redshift": 0.5,
+            "exponential": {
+                "age": (0.2, 2.0),
+                "tau": 0.5,
+                "metallicity": 0.5,
+                "massformed": 9.5,
+            },
+            "dust": {"type": "Calzetti", "Av": 0.2},
+        }
+
+    @staticmethod
+    def _sample_atlas_arrays() -> tuple[
+        NDArray[np.float64],
+        dict[str, NDArray[np.float64]],
+        dict[str, NDArray[np.float64]],
+    ]:
+        """
+        Build deterministic 3-band atlas, parameter, and derived arrays.
+
+        Returns
+        -------
+        model_atlas : ndarray of float64, shape (4, 3)
+            Model photometry values across three bands.
+        param_dict : dict of {str: ndarray of float64}
+            Sampled parameter column dictionary.
+        derived_dict : dict of {str: ndarray of float64}
+            Derived SFH quantity dictionary.
+        """
+        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+
+        model_atlas = np.array(
+            [
+                [1.0e-18, 2.0e-18, 4.0e-18],
+                [2.0e-18, 1.5e-18, 3.0e-18],
+                [3.5e-18, 3.0e-18, 1.2e-18],
+                [0.8e-18, 2.5e-18, 2.0e-18],
+            ],
+            dtype=np.float64,
+        )
+        param_dict = {
+            "exponential:age": np.array([0.4, 0.8, 1.2, 1.6], dtype=np.float64)
+        }
+        derived_dict = {
+            var: np.linspace(9.0, 9.6, 4, dtype=np.float64) for var in _SFH_DERIVED_VARS
+        }
+        return model_atlas, param_dict, derived_dict
+
+    def test_load_atlas_validates_filt_list_metadata(self, tmp_path: Path) -> None:
+        """
+        Verify ``_load_atlas`` validates stored ``filt_list`` metadata.
+
+        Checks that valid atlases populate ``atlas_filt_list``, while
+        length mismatches and duplicate filter entries raise
+        ``ValueError``.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        filt_list = self._write_three_tophat_filters(tmp_path)
+        fi = self._default_fit_instructions()
+        atlas, params, derived = self._sample_atlas_arrays()
+
+        valid_path = tmp_path / "atlas_valid.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            valid_path, fi, filt_list, atlas, params, derived
+        )
+        with AtlasFitter(fi, valid_path, tmp_path / "out_valid") as fitter:
+            assert fitter.atlas_filt_list == tuple(filt_list)
+
+        mismatch_path = tmp_path / "atlas_len_mismatch.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            mismatch_path, fi, filt_list[:2], atlas, params, derived
+        )
+        with pytest.raises(ValueError, match="length"):
+            AtlasFitter(fi, mismatch_path, tmp_path / "out_mismatch")
+
+        dup_path = tmp_path / "atlas_dup_filt.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            dup_path,
+            fi,
+            [filt_list[0], filt_list[1], filt_list[0]],
+            atlas,
+            params,
+            derived,
+        )
+        with pytest.raises(ValueError, match="duplicate"):
+            AtlasFitter(fi, dup_path, tmp_path / "out_dup")
+
+    def test_fit_catalogue_validates_cat_filt_list_and_defaults_to_atlas(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify upfront ``cat_filt_list`` validation and atlas default fallback.
+
+        Ensures invalid filter lists and ``photometry_exists=False`` raise
+        ``ValueError`` before removing existing posterior files under
+        ``overwrite=True``, and confirms ``cat_filt_list=None`` defaults to
+        ``atlas_filt_list`` while ``Path`` entries resolve cleanly.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        from astropy.table import Table
+
+        filt_list = self._write_three_tophat_filters(tmp_path)
+        extra_filt = tmp_path / "band_extra.txt"
+        np.savetxt(
+            extra_filt,
+            np.column_stack(
+                [[10000.0, 10010.0, 11000.0, 11010.0], [0.0, 1.0, 1.0, 0.0]]
+            ),
+        )
+        fi = self._default_fit_instructions()
+        atlas, params, derived = self._sample_atlas_arrays()
+        atlas_path = tmp_path / "atlas_3b.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            atlas_path, fi, filt_list, atlas, params, derived
+        )
+
+        out_path = tmp_path / "out_val"
+        post_dir = out_path / "pipes" / "posterior" / "val_run"
+        post_dir.mkdir(parents=True)
+        existing_h5 = post_dir / "existing.h5"
+        existing_h5.write_bytes(b"keep")
+
+        def _load_data(obj_id: str) -> NDArray[np.float64]:
+            return np.column_stack([atlas[1], np.full(3, 1.0e-19)])
+
+        with AtlasFitter(fi, atlas_path, out_path, seed=13, overwrite=True) as fitter:
+            for bad_filts, pattern in (
+                ([filt_list[0], str(extra_filt)], "not present in the atlas"),
+                ([filt_list[0], filt_list[0]], "duplicate"),
+                ([], "must not be empty"),
+                (filt_list[0], "must be a sequence"),
+            ):
+                with pytest.raises(ValueError, match=pattern):
+                    fitter.fit_catalogue(
+                        IDs=["1"],
+                        load_data=_load_data,
+                        cat_filt_list=bad_filts,
+                        run="val_run",
+                        n_posterior=10,
+                        phot_units="ergscma",
+                    )
+
+            with pytest.raises(ValueError, match="Photometric data is required"):
+                fitter.fit_catalogue(
+                    IDs=["1"],
+                    load_data=_load_data,
+                    photometry_exists=False,
+                    cat_filt_list=filt_list,
+                    run="val_run",
+                    n_posterior=10,
+                    phot_units="ergscma",
+                )
+
+            assert existing_h5.is_file()
+            assert existing_h5.read_bytes() == b"keep"
+
+            # Default cat_filt_list=None falls back to atlas_filt_list
+            fitter.fit_catalogue(
+                IDs=["1"],
+                load_data=_load_data,
+                cat_filt_list=None,
+                run="default_run",
+                n_posterior=20,
+                phot_units="ergscma",
+            )
+            cat_default = Table.read(out_path / "default_run.fits")
+
+            # Path objects match the string entries stored in the atlas
+            fitter.fit_catalogue(
+                IDs=["1"],
+                load_data=_load_data,
+                cat_filt_list=[Path(f) for f in filt_list],
+                run="path_run",
+                n_posterior=20,
+                phot_units="ergscma",
+            )
+            cat_paths = Table.read(out_path / "path_run.fits")
+
+        np.testing.assert_allclose(
+            cat_default["log_evidence"][0], cat_paths["log_evidence"][0], rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            cat_default["exponential:age_50"][0],
+            cat_paths["exponential:age_50"][0],
+            rtol=1e-12,
+        )
+
+    def test_fit_catalogue_subset_and_reordered_cat_filt_list(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify reordered and subset ``cat_filt_list`` match canonical fits.
+
+        Confirms that reordering ``[f3, f1, f2]`` reproduces the canonical
+        ``[f1, f2, f3]`` fit exactly, and that fitting a subset
+        ``[f3, f1]`` against a 3-band atlas matches fitting directly
+        against a 2-band atlas built in that order for both
+        ``full_catalogue=False`` and ``full_catalogue=True``.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        import h5py
+        from astropy.table import Table
+
+        filt_list = self._write_three_tophat_filters(tmp_path)
+        fi = self._default_fit_instructions()
+        atlas_3b, params, derived = self._sample_atlas_arrays()
+        atlas_3b_path = tmp_path / "atlas_3b_map.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            atlas_3b_path, fi, filt_list, atlas_3b, params, derived
+        )
+
+        subset_order = [2, 0]
+        subset_filts = [filt_list[i] for i in subset_order]
+        atlas_2b = np.ascontiguousarray(atlas_3b[:, subset_order])
+        atlas_2b_path = tmp_path / "atlas_2b_ref.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            atlas_2b_path, fi, subset_filts, atlas_2b, params, derived
+        )
+
+        obs_3b = np.column_stack([atlas_3b[2] * 1.05, np.array([2e-19, 1e-19, 3e-19])])
+        reorder_idx = [2, 0, 1]
+        reorder_filts = [filt_list[i] for i in reorder_idx]
+        obs_reorder = obs_3b[reorder_idx]
+        obs_subset = obs_3b[subset_order]
+
+        out_3b = tmp_path / "out_3b"
+        out_2b = tmp_path / "out_2b"
+        with (
+            AtlasFitter(fi, atlas_3b_path, out_3b, seed=21, overwrite=True) as f3,
+            AtlasFitter(fi, atlas_2b_path, out_2b, seed=21, overwrite=True) as f2,
+        ):
+            f3.fit_catalogue(
+                IDs=["obj"],
+                load_data=lambda _: obs_3b,
+                cat_filt_list=filt_list,
+                run="canon",
+                n_posterior=30,
+                phot_units="ergscma",
+            )
+            f3.fit_catalogue(
+                IDs=["obj"],
+                load_data=lambda _: obs_reorder,
+                cat_filt_list=reorder_filts,
+                run="reordered",
+                n_posterior=30,
+                phot_units="ergscma",
+            )
+
+            with (
+                h5py.File(out_3b / "pipes/posterior/canon/obj.h5", "r") as hc,
+                h5py.File(out_3b / "pipes/posterior/reordered/obj.h5", "r") as hr,
+            ):
+                np.testing.assert_allclose(hc["samples2d"][()], hr["samples2d"][()])
+                np.testing.assert_allclose(hc["chisq_phot"][()], hr["chisq_phot"][()])
+                np.testing.assert_allclose(hc["lnz"][()], hr["lnz"][()], rtol=1e-12)
+
+            for full_cat in (False, True):
+                run_name = f"sub_{'full' if full_cat else 'fast'}"
+                f3.fit_catalogue(
+                    IDs=["obj"],
+                    load_data=lambda _: obs_subset,
+                    cat_filt_list=subset_filts,
+                    run=run_name,
+                    n_posterior=30,
+                    full_catalogue=full_cat,
+                    phot_units="ergscma",
+                )
+                f2.fit_catalogue(
+                    IDs=["obj"],
+                    load_data=lambda _: obs_subset,
+                    cat_filt_list=subset_filts,
+                    run=run_name,
+                    n_posterior=30,
+                    full_catalogue=full_cat,
+                    phot_units="ergscma",
+                )
+                cat_sub = Table.read(out_3b / f"{run_name}.fits")
+                cat_ref = Table.read(out_2b / f"{run_name}.fits")
+                np.testing.assert_allclose(
+                    cat_sub["log_evidence"][0], cat_ref["log_evidence"][0], rtol=1e-12
+                )
+                np.testing.assert_allclose(
+                    cat_sub["exponential:age_50"][0],
+                    cat_ref["exponential:age_50"][0],
+                    rtol=1e-12,
+                )
+                if full_cat:
+                    assert int(cat_sub["n_bands"][0]) == 2
+                    np.testing.assert_allclose(
+                        cat_sub["chisq_phot"][0], cat_ref["chisq_phot"][0], rtol=1e-12
+                    )
+
+    def test_fit_catalogue_vary_filt_list_subsets_and_validation(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify ``vary_filt_list=True`` validation and per-object band mapping.
+
+        Checks validation errors (missing list, wrong length, 1D list of
+        strings, unknown filter without clobbering existing outputs, and
+        atlases without recorded ``filt_list``), and confirms a 3-object
+        catalogue with varying filter subsets matches direct `fit_single`
+        evaluations on the sliced atlas columns.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        import h5py
+        from astropy.table import Table
+
+        from bagpipes_extended.sed import atlas_fitter as af_mod
+        from bagpipes_extended.sed.atlas_fitter import (
+            _derive_object_seed,
+            _FastPhotGalaxy,
+        )
+
+        filt_list = self._write_three_tophat_filters(tmp_path)
+        extra_filt = tmp_path / "unknown_band.txt"
+        np.savetxt(
+            extra_filt,
+            np.column_stack(
+                [[10000.0, 10010.0, 11000.0, 11010.0], [0.0, 1.0, 1.0, 0.0]]
+            ),
+        )
+        fi = self._default_fit_instructions()
+        atlas_3b, params, derived = self._sample_atlas_arrays()
+        atlas_path = tmp_path / "atlas_vary.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            atlas_path, fi, filt_list, atlas_3b, params, derived
+        )
+
+        # Atlas without filt_list must reject vary_filt_list=True
+        no_fl_path = tmp_path / "atlas_no_fl.h5"
+        TestUnitsScalingAndDtypeFixes._write_test_atlas(
+            no_fl_path, fi, atlas_3b, params, phot_units="ergscma"
+        )
+        with AtlasFitter(fi, no_fl_path, tmp_path / "out_no_fl") as f_no_fl:
+            with pytest.raises(ValueError, match="requires an atlas with `filt_list`"):
+                f_no_fl.fit_catalogue(
+                    IDs=["a"],
+                    load_data=lambda _: np.ones((3, 2)),
+                    cat_filt_list=[filt_list],
+                    vary_filt_list=True,
+                    phot_units="ergscma",
+                )
+
+        obj_orders = {
+            "a": [0, 1, 2],
+            "b": [0, 2],
+            "c": [2, 1],
+        }
+        per_obj_filts = [[filt_list[i] for i in obj_orders[k]] for k in ("a", "b", "c")]
+        obs_base = np.column_stack(
+            [atlas_3b[0] * 1.1, np.array([1.5e-19, 2e-19, 2.5e-19])]
+        )
+        obs_by_id = {oid: obs_base[idxs] for oid, idxs in obj_orders.items()}
+
+        out_path = tmp_path / "out_vary"
+        post_dir = out_path / "pipes" / "posterior" / "vary_err"
+        post_dir.mkdir(parents=True)
+        keep_h5 = post_dir / "keep.h5"
+        keep_h5.write_bytes(b"keep")
+
+        with AtlasFitter(fi, atlas_path, out_path, seed=31, overwrite=True) as fitter:
+            with pytest.raises(ValueError, match="must be provided"):
+                fitter.fit_catalogue(
+                    IDs=["a", "b"],
+                    load_data=lambda oid: obs_by_id[oid],
+                    cat_filt_list=None,
+                    vary_filt_list=True,
+                    run="vary_err",
+                    phot_units="ergscma",
+                )
+            with pytest.raises(ValueError, match="same number of elements"):
+                fitter.fit_catalogue(
+                    IDs=["a", "b"],
+                    load_data=lambda oid: obs_by_id[oid],
+                    cat_filt_list=[filt_list],
+                    vary_filt_list=True,
+                    run="vary_err",
+                    phot_units="ergscma",
+                )
+            with pytest.raises(ValueError, match="must be a sequence of filter paths"):
+                fitter.fit_catalogue(
+                    IDs=["a", "b", "c"],
+                    load_data=lambda oid: obs_by_id[oid],
+                    cat_filt_list=filt_list,
+                    vary_filt_list=True,
+                    run="vary_err",
+                    phot_units="ergscma",
+                )
+            with pytest.raises(ValueError, match="not present in the atlas"):
+                fitter.fit_catalogue(
+                    IDs=["a", "b"],
+                    load_data=lambda oid: obs_by_id[oid],
+                    cat_filt_list=[filt_list, [filt_list[0], str(extra_filt)]],
+                    vary_filt_list=True,
+                    run="vary_err",
+                    phot_units="ergscma",
+                )
+            assert keep_h5.is_file()
+            assert keep_h5.read_bytes() == b"keep"
+
+            for full_cat in (False, True):
+                run_name = f"vary_{'full' if full_cat else 'fast'}"
+                with patch(
+                    "bagpipes_extended.sed.atlas_fitter._normalise_filt_path",
+                    wraps=af_mod._normalise_filt_path,
+                ) as mock_norm:
+                    fitter.fit_catalogue(
+                        IDs=["a", "b", "c"],
+                        load_data=lambda oid: obs_by_id[oid],
+                        cat_filt_list=per_obj_filts,
+                        vary_filt_list=True,
+                        run=run_name,
+                        n_posterior=25,
+                        full_catalogue=full_cat,
+                        phot_units="ergscma",
+                    )
+                assert mock_norm.call_count == len(filt_list)
+                cat = Table.read(out_path / f"{run_name}.fits")
+                rows = {str(r["#ID"]): r for r in cat}
+                for oid, idxs in obj_orders.items():
+                    wavs = np.arange(len(idxs), dtype=np.float64) * 1000.0 + 4500.0
+                    gal = _FastPhotGalaxy(
+                        oid,
+                        np.column_stack([wavs, obs_by_id[oid]]),
+                        out_units="ergscma",
+                    )
+                    ref = fit_single(
+                        gal,
+                        atlas_cfg=fitter._atlas_cfg,
+                        n_posterior=25,
+                        rng_seed=_derive_object_seed(31, oid),
+                        model_atlas=np.ascontiguousarray(atlas_3b[:, idxs]),
+                        param_samples=fitter.shared_param_samples,
+                    )
+                    np.testing.assert_allclose(
+                        rows[oid]["log_evidence"], ref["lnz"], rtol=1e-12
+                    )
+                    with h5py.File(
+                        out_path / f"pipes/posterior/{run_name}/{oid}.h5", "r"
+                    ) as h5f:
+                        np.testing.assert_allclose(
+                            h5f["samples2d"][()], ref["samples2d"]
+                        )
+                    if full_cat:
+                        assert int(rows[oid]["n_bands"]) == len(idxs)
+
+    def test_fit_single_band_indices_validation_and_worker_task_forwarding(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        Verify ``band_indices`` validation and ``_fit_object_task`` forwarding.
+
+        Parameters
+        ----------
+        monkeypatch : pytest.MonkeyPatch
+            Pytest fixture used to isolate module-level worker globals.
+        """
+        from bagpipes_extended.sed import atlas_fitter as af_mod
+        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+
+        atlas = np.array([[1.0, 2.0, 3.0], [2.0, 1.0, 0.5]], dtype=np.float64)
+        param_samples = np.array([[0.5, 1.5]], dtype=np.float64)
+        cfg = _AtlasConfig(params=("dust:Av",), sampled_params=("dust:Av",))
+        gal_2 = _FastPhotGalaxy(
+            "g2", np.array([[4500.0, 1.0, 0.1], [6500.0, 2.0, 0.1]]), "ergscma"
+        )
+
+        # Mismatched band count with band_indices=None
+        with pytest.raises(ValueError, match="band count mismatch"):
+            fit_single(
+                gal_2, atlas_cfg=cfg, model_atlas=atlas, param_samples=param_samples
+            )
+
+        for bad_idx, pattern in (
+            ([], "non-empty 1D"),
+            ([0, 3], "must lie in"),
+            ([-1, 0], "must lie in"),
+            ([1, 1], "duplicate"),
+            ([0], "does not match galaxy photometry band count"),
+        ):
+            with pytest.raises(ValueError, match=pattern):
+                fit_single(
+                    gal_2,
+                    atlas_cfg=cfg,
+                    model_atlas=atlas,
+                    param_samples=param_samples,
+                    band_indices=bad_idx,
+                )
+
+        # Worker forwarding for 4-tuple tasks
+        base_cfg = {
+            "atlas_cfg": cfg,
+            "load_data": MagicMock(),
+            "posterior_parent_path": Path("."),
+            "out_path": Path("."),
+            "spectrum_exists": False,
+            "photometry_exists": True,
+            "load_indices": None,
+            "index_list": None,
+            "redshift_range": 0.01,
+            "fit_instructions": {"dust": {"Av": (0.0, 2.0)}},
+            "model_kwargs": {"filt_list": ["f1", "f3"], "phot_units": "ergscma"},
+            "run": ".",
+            "n_posterior": 10,
+            "full_catalogue": False,
+            "vars": ["dust:Av"],
+            "rng_seed": 42,
+            "vary_filt_list": False,
+            "cat_filt_list": ["f1", "f3"],
+            "fit_instructions_str": "{}",
+            "eff_wavs": None,
+            "phot_units": "ergscma",
+        }
+        monkeypatch.setattr(af_mod, "_worker_cfg", base_cfg)
+        monkeypatch.setattr(af_mod, "worker_spec_gen", MagicMock())
+
+        with patch("bagpipes_extended.sed.atlas_fitter.fit_object") as mock_fit_obj:
+            af_mod._fit_object_task(("id4", None, 1.0, (2, 0)))
+            assert mock_fit_obj.call_args.kwargs["band_indices"] == (2, 0)
+
+            af_mod._fit_object_task(("id_none", None, 1.0, None))
+            assert mock_fit_obj.call_args.kwargs["band_indices"] is None
