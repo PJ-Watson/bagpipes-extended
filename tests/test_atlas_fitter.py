@@ -2492,3 +2492,356 @@ class TestParityAndInspection:
             inspect_atlas(tmp_path / "missing_atlas.h5")
         with pytest.raises(IsADirectoryError, match="got directory"):
             inspect_atlas(tmp_path)
+
+
+class TestMakePlotsAndAnalysisHooks:
+    """
+    Tests for upstream-compatible ``make_plots`` and ``analysis_function`` hooks.
+
+    Verifies upfront callable validation, execution ordering and cwd
+    restoration (including ``"mujy"`` atlases and raised exceptions),
+    PDF output generation for nested ``run`` paths, the conditional
+    ``calib`` plotting branch, and worker-task forwarding.
+    """
+
+    @staticmethod
+    def _build_two_param_atlas(
+        tmp_path: Path,
+        phot_units: str = "ergscma",
+        name: str = "atlas_hooks.h5",
+    ) -> tuple[Path, dict[str, Any], list[str], NDArray[np.float64]]:
+        """
+        Write a small 2-parameter HDF5 atlas suitable for upstream plotting.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            Temporary directory in which filter and atlas files are written.
+        phot_units : str, optional
+            Photometry units stored in the atlas (``"ergscma"`` or
+            ``"mujy"``). By default ``"ergscma"``.
+        name : str, optional
+            Filename for the HDF5 atlas. By default ``"atlas_hooks.h5"``.
+
+        Returns
+        -------
+        atlas_path : pathlib.Path
+            Path to the generated HDF5 atlas.
+        fit_instructions : dict
+            Model specification dictionary with two free parameters.
+        filt_list : list of str
+            Paths to the three top-hat filter curves.
+        obs : ndarray of float64, shape (3, 2)
+            Observed fluxes and generous errors yielding a non-degenerate
+            posterior across the atlas samples.
+        """
+        from bagpipes import filters
+
+        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+
+        filt_list = TestFilterListValidation._write_three_tophat_filters(tmp_path)
+        fi = {
+            "redshift": 0.5,
+            "exponential": {
+                "age": (0.2, 2.0),
+                "tau": 0.5,
+                "metallicity": 0.5,
+                "massformed": 9.5,
+            },
+            "dust": {"type": "Calzetti", "Av": (0.0, 1.0)},
+        }
+        base_erg = np.array(
+            [
+                [1.0e-18, 1.2e-18, 1.4e-18],
+                [1.1e-18, 1.25e-18, 1.35e-18],
+                [1.05e-18, 1.15e-18, 1.45e-18],
+                [1.15e-18, 1.22e-18, 1.38e-18],
+                [0.98e-18, 1.18e-18, 1.42e-18],
+                [1.12e-18, 1.28e-18, 1.32e-18],
+            ],
+            dtype=np.float64,
+        )
+        eff_wavs = np.asarray(filters.filter_set(filt_list).eff_wavs, dtype=float)
+        conv = (1e-29 * 2.9979e18) / (eff_wavs**2)
+        if phot_units == "mujy":
+            model_atlas = base_erg / conv[np.newaxis, :]
+            obs_flux = model_atlas[0] * 1.02
+            obs_err = model_atlas[0] * 0.5
+        else:
+            model_atlas = base_erg
+            obs_flux = base_erg[0] * 1.02
+            obs_err = base_erg[0] * 0.5
+
+        param_dict = {
+            "dust:Av": np.array([0.1, 0.25, 0.4, 0.55, 0.7, 0.85], dtype=np.float64),
+            "exponential:age": np.array(
+                [0.4, 0.7, 1.0, 1.3, 1.6, 1.9], dtype=np.float64
+            ),
+        }
+        derived_dict = {
+            var: np.linspace(9.0, 9.5, 6, dtype=np.float64) for var in _SFH_DERIVED_VARS
+        }
+        atlas_path = tmp_path / name
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            atlas_path,
+            fi,
+            filt_list,
+            model_atlas,
+            param_dict,
+            derived_dict,
+            phot_units=phot_units,
+        )
+        return atlas_path, fi, filt_list, np.column_stack([obs_flux, obs_err])
+
+    def test_analysis_function_validation_and_execution_order(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify ``analysis_function`` validation, order, units, and cwd safety.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        import os
+
+        import bagpipes
+
+        atlas_erg, fi, filt_list, obs_erg = self._build_two_param_atlas(
+            tmp_path, phot_units="ergscma", name="atlas_erg_hook.h5"
+        )
+        atlas_mujy, _, _, obs_mujy = self._build_two_param_atlas(
+            tmp_path, phot_units="mujy", name="atlas_mujy_hook.h5"
+        )
+
+        out_dir = tmp_path / "out_hooks"
+        post_dir = out_dir / "pipes" / "posterior" / "val_run"
+        post_dir.mkdir(parents=True)
+        keep_h5 = post_dir / "keep.h5"
+        keep_h5.write_bytes(b"keep")
+
+        orig_cwd = os.getcwd()
+        orig_bp_dir = bagpipes.utils.working_dir
+
+        with AtlasFitter(fi, atlas_erg, out_dir, seed=7, overwrite=True) as fitter:
+            with pytest.raises(TypeError, match="must be callable or None"):
+                fitter.fit_catalogue(
+                    IDs=["1"],
+                    load_data=lambda _: obs_erg,
+                    cat_filt_list=filt_list,
+                    run="val_run",
+                    analysis_function="not_callable",
+                    phot_units="ergscma",
+                )
+            assert keep_h5.is_file()
+            assert keep_h5.read_bytes() == b"keep"
+
+            # Verify analysis_function receives bagpipes.fit and runs before plots
+            events: list[str] = []
+            seen_units: list[str] = []
+
+            def _analysis(obj_fit: bagpipes.fit) -> None:
+                assert isinstance(obj_fit, bagpipes.fit)
+                assert hasattr(obj_fit, "galaxy")
+                assert hasattr(obj_fit, "posterior")
+                assert hasattr(obj_fit, "fitted_model")
+                assert hasattr(obj_fit, "results")
+                seen_units.append(obj_fit.galaxy.out_units)
+                events.append("analysis")
+
+            def _record_plot(*args: Any, **kwargs: Any) -> None:
+                events.append("plot")
+
+            with (
+                patch.object(
+                    bagpipes.fit, "plot_spectrum_posterior", side_effect=_record_plot
+                ),
+                patch.object(bagpipes.fit, "plot_corner"),
+                patch.object(bagpipes.fit, "plot_1d_posterior"),
+                patch.object(bagpipes.fit, "plot_sfh_posterior"),
+            ):
+                fitter.fit_catalogue(
+                    IDs=["1"],
+                    load_data=lambda _: obs_erg,
+                    cat_filt_list=filt_list,
+                    run="order_run",
+                    n_posterior=20,
+                    make_plots=True,
+                    analysis_function=_analysis,
+                    phot_units="ergscma",
+                )
+            assert events == ["analysis", "plot"]
+            assert seen_units == ["ergscma"]
+            assert os.getcwd() == orig_cwd
+            assert bagpipes.utils.working_dir == orig_bp_dir
+
+            # Exception inside analysis_function still restores cwd & working_dir
+            def _boom(obj_fit: bagpipes.fit) -> None:
+                raise RuntimeError("hook failure")
+
+            with pytest.raises(RuntimeError, match="hook failure"):
+                fitter.fit_catalogue(
+                    IDs=["1"],
+                    load_data=lambda _: obs_erg,
+                    cat_filt_list=filt_list,
+                    run="boom_run",
+                    n_posterior=10,
+                    analysis_function=_boom,
+                    phot_units="ergscma",
+                )
+            assert os.getcwd() == orig_cwd
+            assert bagpipes.utils.working_dir == orig_bp_dir
+
+        # mujy atlas passes an ergscma bagpipes.galaxy into analysis_function
+        mujy_units: list[str] = []
+        with AtlasFitter(
+            fi, atlas_mujy, tmp_path / "out_mujy_hook", seed=7, overwrite=True
+        ) as fitter_m:
+            fitter_m.fit_catalogue(
+                IDs=["m1"],
+                load_data=lambda _: obs_mujy,
+                cat_filt_list=filt_list,
+                run="mujy_run",
+                n_posterior=15,
+                analysis_function=lambda f: mujy_units.append(f.galaxy.out_units),
+                phot_units="mujy",
+            )
+        assert mujy_units == ["ergscma"]
+        assert os.getcwd() == orig_cwd
+        assert bagpipes.utils.working_dir == orig_bp_dir
+
+    def test_make_plots_saves_upstream_pdf_files_and_supports_nested_run(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify ``make_plots=True`` writes all four upstream PDF plots.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        import os
+
+        import bagpipes
+
+        atlas_path, fi, filt_list, obs = self._build_two_param_atlas(
+            tmp_path, phot_units="ergscma", name="atlas_pdf.h5"
+        )
+        out_path = tmp_path / "out_pdf"
+        orig_cwd = os.getcwd()
+        orig_bp_dir = bagpipes.utils.working_dir
+
+        with AtlasFitter(
+            atlas_path=atlas_path,
+            fit_instructions=fi,
+            out_path=out_path,
+            seed=17,
+            overwrite=True,
+        ) as fitter:
+            fitter.fit_catalogue(
+                IDs=["g1"],
+                load_data=lambda _: obs,
+                cat_filt_list=filt_list,
+                run="field_a/plot_run",
+                n_posterior=30,
+                make_plots=True,
+                phot_units="ergscma",
+            )
+
+        plot_dir = out_path / "pipes" / "plots" / "field_a" / "plot_run"
+        for suffix in ("_fit.pdf", "_corner.pdf", "_1d_post.pdf", "_sfh.pdf"):
+            pdf_file = plot_dir / f"g1{suffix}"
+            assert pdf_file.is_file()
+            assert pdf_file.stat().st_size > 0
+
+        assert os.getcwd() == orig_cwd
+        assert bagpipes.utils.working_dir == orig_bp_dir
+
+    def test_make_plots_calib_branch_and_worker_task_forwarding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """
+        Verify conditional ``plot_calibration`` and worker-task forwarding.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        monkeypatch : pytest.MonkeyPatch
+            Pytest fixture used to isolate module-level worker globals.
+        """
+        from bagpipes_extended.sed import atlas_fitter as af_mod
+
+        for has_calib in (False, True):
+            mock_fit = MagicMock()
+            mock_fit.fitted_model.fit_instructions = (
+                {"calib": {"type": "polynomial_bayesian"}} if has_calib else {}
+            )
+            with patch(
+                "bagpipes_extended.sed.atlas_fitter.bagpipes.fit",
+                return_value=mock_fit,
+            ):
+                af_mod._run_post_fit_hooks(
+                    ID="1",
+                    galaxy=MagicMock(),
+                    load_data=MagicMock(),
+                    filt_list=None,
+                    fit_instructions={},
+                    out_path=tmp_path,
+                    run="calib_test",
+                    n_posterior=10,
+                    spectrum_exists=False,
+                    photometry_exists=True,
+                    load_indices=None,
+                    index_list=None,
+                    phot_units="ergscma",
+                    atlas_phot_units="ergscma",
+                    make_plots=True,
+                    analysis_function=None,
+                )
+            mock_fit.plot_spectrum_posterior.assert_called_once()
+            mock_fit.plot_corner.assert_called_once()
+            mock_fit.plot_1d_posterior.assert_called_once()
+            mock_fit.plot_sfh_posterior.assert_called_once()
+            if has_calib:
+                mock_fit.plot_calibration.assert_called_once()
+            else:
+                mock_fit.plot_calibration.assert_not_called()
+
+        # Worker forwarding for make_plots and analysis_function
+        sentinel_cb = MagicMock()
+        cfg = _AtlasConfig(params=("dust:Av",), sampled_params=("dust:Av",))
+        worker_cfg = {
+            "atlas_cfg": cfg,
+            "load_data": MagicMock(),
+            "posterior_parent_path": tmp_path,
+            "out_path": tmp_path,
+            "spectrum_exists": False,
+            "photometry_exists": True,
+            "load_indices": None,
+            "index_list": None,
+            "redshift_range": 0.01,
+            "fit_instructions": {"dust": {"Av": (0.0, 2.0)}},
+            "model_kwargs": {"filt_list": ["f1"], "phot_units": "ergscma"},
+            "run": ".",
+            "n_posterior": 10,
+            "full_catalogue": False,
+            "vars": ["dust:Av"],
+            "rng_seed": 42,
+            "vary_filt_list": False,
+            "cat_filt_list": ["f1"],
+            "fit_instructions_str": "{}",
+            "eff_wavs": None,
+            "phot_units": "ergscma",
+            "make_plots": True,
+            "analysis_function": sentinel_cb,
+        }
+        monkeypatch.setattr(af_mod, "_worker_cfg", worker_cfg)
+        monkeypatch.setattr(af_mod, "worker_spec_gen", MagicMock())
+
+        with patch("bagpipes_extended.sed.atlas_fitter.fit_object") as mock_fit_obj:
+            af_mod._fit_object_task(("w1", None, 1.0, None))
+            assert mock_fit_obj.call_args.kwargs["make_plots"] is True
+            assert mock_fit_obj.call_args.kwargs["analysis_function"] is sentinel_cb

@@ -12,7 +12,8 @@ import multiprocessing
 import os
 import warnings
 import zlib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import repeat
@@ -1265,6 +1266,144 @@ def fit_single(
     return results
 
 
+@contextmanager
+def _chdir_bagpipes(target_dir: Path) -> Iterator[None]:
+    """
+    Temporarily change both the OS cwd and ``bagpipes.utils.working_dir``.
+
+    Parameters
+    ----------
+    target_dir : pathlib.Path
+        Directory to enter for upstream `bagpipes` I/O.
+    """
+    prev_cwd = os.getcwd()
+    prev_working_dir = bagpipes.utils.working_dir
+    try:
+        os.chdir(target_dir)
+        bagpipes.utils.working_dir = str(target_dir)
+        yield
+    finally:
+        os.chdir(prev_cwd)
+        bagpipes.utils.working_dir = prev_working_dir
+
+
+def _run_post_fit_hooks(
+    *,
+    ID: str,
+    galaxy: bagpipes.galaxy,
+    load_data: Callable | None,
+    filt_list: ArrayLike | None,
+    fit_instructions: dict | None,
+    out_path: Path | None,
+    run: str,
+    n_posterior: int,
+    spectrum_exists: bool,
+    photometry_exists: bool,
+    load_indices: Callable | str | None,
+    index_list: list | None,
+    phot_units: str,
+    atlas_phot_units: str,
+    make_plots: bool,
+    analysis_function: Callable | None,
+) -> None:
+    """
+    Run upstream-compatible ``analysis_function`` and ``make_plots`` hooks.
+
+    Constructs a `bagpipes.fit` instance backed by the saved posterior
+    ``.h5`` file under ``out_path`` (switching working directories safely
+    and resolving filter paths beforehand), invokes ``analysis_function``
+    first, and then generates the standard upstream `bagpipes` posterior
+    plots when requested.
+
+    Parameters
+    ----------
+    ID : str
+        Unique identifier for the galaxy.
+    galaxy : `bagpipes.galaxy`
+        Observed galaxy object created by `fit_object`.
+    load_data : callable or None
+        Catalogue data loader function.
+    filt_list : array_like of str or None
+        Filter curve paths for this object.
+    fit_instructions : dict or None
+        Model specification dictionary.
+    out_path : pathlib.Path or None
+        Base output directory containing ``pipes/``.
+    run : str
+        Run subfolder name under ``pipes/``.
+    n_posterior : int
+        Number of posterior samples to load into `bagpipes.fit`.
+    spectrum_exists : bool
+        Whether spectroscopic data is returned by ``load_data``.
+    photometry_exists : bool
+        Whether photometric data is returned by ``load_data``.
+    load_indices : callable, str, or None
+        Spectral index loader function or ``"from_spectrum"``.
+    index_list : list of dict or None
+        Spectral index definitions.
+    phot_units : str
+        Units of observed photometry returned by ``load_data``.
+    atlas_phot_units : str
+        Units stored on ``galaxy`` (``"ergscma"`` or ``"mujy"``).
+    make_plots : bool
+        Whether to generate the standard `bagpipes` PDF plots.
+    analysis_function : callable or None
+        Optional callable receiving the `bagpipes.fit` object.
+    """
+    target_dir = Path(out_path).resolve() if out_path is not None else Path.cwd()
+    resolved_filts = (
+        [str(Path(f).resolve()) if Path(f).exists() else str(f) for f in filt_list]
+        if filt_list is not None
+        else None
+    )
+
+    # Pre-create directories (including nested `run` paths)
+    # before bagpipes.utils.make_dirs
+    (target_dir / "pipes" / "posterior" / run).mkdir(parents=True, exist_ok=True)
+    (target_dir / "pipes" / "cats").mkdir(parents=True, exist_ok=True)
+    (target_dir / "pipes" / "plots" / run).mkdir(parents=True, exist_ok=True)
+
+    restore_filt_list = False
+    prev_filt_list = None
+    if atlas_phot_units != "ergscma":
+        fit_galaxy = bagpipes.galaxy(
+            ID,
+            load_data,
+            filt_list=resolved_filts,
+            spectrum_exists=spectrum_exists,
+            photometry_exists=photometry_exists,
+            load_indices=load_indices,
+            index_list=index_list,
+            phot_units=phot_units,
+            out_units="ergscma",
+        )
+    else:
+        fit_galaxy = galaxy
+        if resolved_filts is not None and hasattr(galaxy, "filt_list"):
+            prev_filt_list = galaxy.filt_list
+            galaxy.filt_list = resolved_filts
+            restore_filt_list = True
+
+    try:
+        with _chdir_bagpipes(target_dir):
+            obj_fit = bagpipes.fit(
+                fit_galaxy, fit_instructions, run=run, n_posterior=n_posterior
+            )
+            if analysis_function is not None:
+                analysis_function(obj_fit)
+
+            if make_plots:
+                obj_fit.plot_spectrum_posterior()
+                obj_fit.plot_corner()
+                obj_fit.plot_1d_posterior()
+                obj_fit.plot_sfh_posterior()
+                if "calib" in obj_fit.fitted_model.fit_instructions:
+                    obj_fit.plot_calibration()
+    finally:
+        if restore_filt_list:
+            galaxy.filt_list = prev_filt_list
+
+
 def fit_object(
     ID: str,
     atlas_cfg: _AtlasConfig,
@@ -1294,6 +1433,8 @@ def fit_object(
     spec_gen: BagpipesSpecGenerator | None = None,
     phot_units: str = "mujy",
     band_indices: Sequence[int] | None = None,
+    make_plots: bool = False,
+    analysis_function: Callable | None = None,
 ) -> dict:
     """
     Fit a single object from the catalogue.
@@ -1377,6 +1518,12 @@ def fit_object(
     band_indices : sequence of int, optional
         Indices mapping each observed band in ``filt_list`` to its
         corresponding column in ``model_atlas``. By default ``None``.
+    make_plots : bool, optional
+        If ``True``, generate the standard upstream `bagpipes` posterior
+        plots under ``{out_path}/pipes/plots/{run}``. By default ``False``.
+    analysis_function : callable, optional
+        Optional function invoked on the completed `bagpipes.fit` object
+        before plotting. By default ``None``.
 
     Returns
     -------
@@ -1439,6 +1586,26 @@ def fit_object(
             }
             if "chisq_phot" in file:
                 results["chisq_phot"] = file["chisq_phot"][()]
+
+    if make_plots or analysis_function is not None:
+        _run_post_fit_hooks(
+            ID=ID,
+            galaxy=galaxy,
+            load_data=load_data,
+            filt_list=filt_list,
+            fit_instructions=fit_instructions,
+            out_path=out_path,
+            run=run,
+            n_posterior=n_posterior,
+            spectrum_exists=spectrum_exists,
+            photometry_exists=photometry_exists,
+            load_indices=load_indices,
+            index_list=index_list,
+            phot_units=phot_units,
+            atlas_phot_units=atlas_phot_units,
+            make_plots=make_plots,
+            analysis_function=analysis_function,
+        )
 
     need_full_sed = full_catalogue or any(v in ("UV_colour", "VJ_colour") for v in vars)
 
@@ -1554,6 +1721,8 @@ def _fit_object_task(task: tuple) -> dict:
         spec_gen=task_spec_gen,
         phot_units=cfg["phot_units"],
         band_indices=band_indices,
+        make_plots=cfg.get("make_plots", False),
+        analysis_function=cfg.get("analysis_function"),
     )
 
 
@@ -2168,8 +2337,9 @@ class AtlasFitter:
             ``False``. In this case, ``load_data()`` should only return a
             spectrum. By default ``True``.
         make_plots : bool, optional
-            Whether to make output plots for each object. By default
-            ``False``.
+            Whether to make the standard upstream `bagpipes` posterior
+            plots for each object under ``{out_path}/pipes/plots/{run}``.
+            By default ``False``.
         cat_filt_list : array_like, optional
             The ``filt_list``, or a list of ``filt_list`` for the
             catalogue. Each requested filter must exist in the atlas's
@@ -2236,6 +2406,8 @@ class AtlasFitter:
 
         Raises
         ------
+        TypeError
+            If ``analysis_function`` is provided and is not callable.
         ValueError
             If ``phot_units`` is not ``"ergscma"`` or ``"mujy"``, if
             ``photometry_exists`` is ``False``, or if ``cat_filt_list``
@@ -2249,6 +2421,8 @@ class AtlasFitter:
             )
         if not photometry_exists:
             raise ValueError("Photometric data is required for AtlasFitter.")
+        if analysis_function is not None and not callable(analysis_function):
+            raise TypeError("`analysis_function` must be callable or None.")
 
         self.IDs = np.array(IDs).astype(str)
         self.load_data = load_data
@@ -2417,6 +2591,8 @@ class AtlasFitter:
                     spec_gen=local_spec_gen,
                     phot_units=phot_units,
                     band_indices=b_idx,
+                    make_plots=self.make_plots,
+                    analysis_function=self.analysis_function,
                 )
                 for obj_id, fl, z_val, b_idx in tqdm(
                     zip(self.IDs, filt_iter, z_iter, band_idx_iter),
@@ -2446,6 +2622,8 @@ class AtlasFitter:
                 "cat_filt_list": None if vary_filt_list else fixed_filt_list,
                 "eff_wavs": eff_wavs,
                 "phot_units": phot_units,
+                "make_plots": self.make_plots,
+                "analysis_function": self.analysis_function,
             }
 
             self.initialise_process_pool(n_proc, worker_cfg=worker_cfg)
