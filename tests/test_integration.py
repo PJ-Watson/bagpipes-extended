@@ -199,8 +199,8 @@ def test_end_to_end_factored_atlas_to_bagpipes_posterior(
             phot_units="mujy",
         )
 
-    cat_fast = Table.read(out_path / "e2e_fast.fits")
-    cat_full = Table.read(out_path / "e2e_full.fits")
+    cat_fast = Table.read(out_path / "pipes" / "cats" / "e2e_fast.fits")
+    cat_full = Table.read(out_path / "pipes" / "cats" / "e2e_full.fits")
     assert len(cat_fast) == 2
     assert len(cat_full) == 2
 
@@ -212,6 +212,7 @@ def test_end_to_end_factored_atlas_to_bagpipes_posterior(
         row_full = full_rows[obj_id]
         assert np.isfinite(row_fast["log_evidence"])
         assert np.isfinite(row_fast["log_evidence_err"])
+        assert np.isfinite(row_fast["n_eff"]) and row_fast["n_eff"] > 0.0
         assert abs(row_fast["exponential:massformed_50"] - truth["massformed"]) < 0.15
         assert abs(row_fast["redshift_50"] - truth["redshift"]) < 0.08
         assert abs(row_fast["exponential:age_50"] - truth["age"]) < 0.6
@@ -256,6 +257,7 @@ def test_end_to_end_factored_atlas_to_bagpipes_posterior(
             "sfr",
             "ssfr",
             "mass_weighted_age",
+            "mass_weighted_zmet",
         ):
             np.testing.assert_allclose(
                 row_fast[f"{var}_50"],
@@ -375,10 +377,11 @@ def test_end_to_end_unscaled_fixed_mass_to_bagpipes_posterior(
             phot_units="ergscma",
         )
 
-    cat = Table.read(out_path / "e2e_fixed.fits")
+    cat = Table.read(out_path / "pipes" / "cats" / "e2e_fixed.fits")
     assert len(cat) == 1
     row = cat[0]
     assert np.isfinite(row["log_evidence"])
+    assert np.isfinite(row["n_eff"]) and row["n_eff"] > 0.0
     assert abs(row["exponential:age_50"] - true_age) < 0.3
 
     monkeypatch.chdir(out_path)
@@ -399,7 +402,14 @@ def test_end_to_end_unscaled_fixed_mass_to_bagpipes_posterior(
         np.median(post.samples["exponential:age"]),
         rtol=1e-6,
     )
-    for var in ("stellar_mass", "formed_mass", "sfr", "ssfr", "mass_weighted_age"):
+    for var in (
+        "stellar_mass",
+        "formed_mass",
+        "sfr",
+        "ssfr",
+        "mass_weighted_age",
+        "mass_weighted_zmet",
+    ):
         np.testing.assert_allclose(
             row[f"{var}_50"],
             np.median(post.samples[var]),

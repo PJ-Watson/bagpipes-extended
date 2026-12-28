@@ -10,6 +10,7 @@ clarity, and any use of this module should cite
 import atexit
 import multiprocessing
 import os
+import warnings
 import zlib
 from collections.abc import Sequence
 from copy import deepcopy
@@ -20,7 +21,7 @@ from multiprocessing.managers import SharedMemoryManager
 from os import PathLike
 from pathlib import Path
 from types import TracebackType
-from typing import Callable, Self
+from typing import Any, Callable, Self
 
 import bagpipes
 import h5py
@@ -49,7 +50,130 @@ from bagpipes_extended.sed.specgen import (
     ExtendedSFH,
 )
 
-__all__ = ["AtlasFitter"]
+__all__ = ["AtlasFitter", "inspect_atlas"]
+
+
+def inspect_atlas(atlas_path: PathLike) -> dict[str, Any]:
+    """
+    Read metadata and schema summary from an HDF5 model atlas.
+
+    Inspects HDF5 attributes, dataset shapes/dtypes, and the 1D
+    ``"redshift"`` bounds without loading ``model_atlas`` into memory.
+
+    Parameters
+    ----------
+    atlas_path : PathLike
+        Path to the HDF5 model atlas file produced by `AtlasGenerator`.
+
+    Returns
+    -------
+    dict of {str: Any}
+        Summary dictionary containing ``"path"``, ``"n_samples"``,
+        ``"n_bands"``, ``"atlas_dtype"``, ``"atlas_nbytes"``,
+        ``"fit_instructions"``, ``"model_kwargs"``, ``"phot_units"``,
+        ``"filt_list"``, ``"params"``, ``"sampled_params"``,
+        ``"massformed_factored"``, ``"massformed_ref"``,
+        ``"massformed_param"``, ``"n_generated"``, ``"n_physical"``,
+        ``"physical_fraction"``, ``"z_range"``, ``"has_derived"``, and
+        ``"derived_vars"``.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``atlas_path`` does not exist.
+    IsADirectoryError
+        If ``atlas_path`` points to a directory rather than an HDF5 file.
+    """
+    atlas_file = Path(atlas_path)
+    if not atlas_file.exists():
+        raise FileNotFoundError(f"Atlas file not found: {atlas_file}")
+    if atlas_file.is_dir():
+        raise IsADirectoryError(
+            f"Expected an HDF5 atlas file, got directory: {atlas_file}"
+        )
+
+    with h5py.File(atlas_file, "r") as h5f:
+        fit_instructions = parse_fit_instructions(h5f.attrs["fit_instructions"])
+        model_kwargs = parse_fit_instructions(h5f.attrs["model_kwargs"])
+        params, _, _, _, _ = _process_fit_instructions(fit_instructions)
+
+        model_ds = h5f["model_atlas"]
+        n_samples = int(model_ds.shape[0])
+        n_bands = int(model_ds.shape[1])
+        atlas_dtype = model_ds.dtype
+        atlas_nbytes = int(model_ds.size * model_ds.dtype.itemsize)
+
+        raw_filt_list = model_kwargs.get("filt_list")
+        filt_list = (
+            tuple(str(f) for f in raw_filt_list) if raw_filt_list is not None else None
+        )
+        phot_units = model_kwargs.get("phot_units", "ergscma")
+
+        massformed_factored = bool(h5f.attrs.get("massformed_factored", False))
+        massformed_ref = (
+            float(h5f.attrs["massformed_ref"])
+            if massformed_factored and "massformed_ref" in h5f.attrs
+            else None
+        )
+        massformed_param = (
+            str(h5f.attrs["massformed_param"])
+            if "massformed_param" in h5f.attrs
+            else None
+        )
+        n_generated = (
+            int(h5f.attrs["n_generated"]) if "n_generated" in h5f.attrs else None
+        )
+        n_physical = (
+            int(h5f.attrs["n_physical"]) if "n_physical" in h5f.attrs else n_samples
+        )
+        physical_fraction = (
+            float(h5f.attrs["physical_fraction"])
+            if "physical_fraction" in h5f.attrs
+            else None
+        )
+
+        ordered_sampled = [p for p in params if p in h5f]
+        extra_sampled = [
+            k
+            for k in h5f.keys()
+            if k not in ("model_atlas", "derived") and k not in ordered_sampled
+        ]
+        sampled_params = tuple(ordered_sampled + extra_sampled)
+
+        if "redshift" in h5f and h5f["redshift"].shape[0] > 0:
+            z_vals = h5f["redshift"][:]
+            z_range: tuple[float, float] | None = (
+                float(np.min(z_vals)),
+                float(np.max(z_vals)),
+            )
+        else:
+            z_range = None
+
+        derived_vars = tuple(h5f["derived"].keys()) if "derived" in h5f else ()
+        has_derived = all(v in derived_vars for v in _SFH_DERIVED_VARS)
+
+    return {
+        "path": atlas_file,
+        "n_samples": n_samples,
+        "n_bands": n_bands,
+        "atlas_dtype": atlas_dtype,
+        "atlas_nbytes": atlas_nbytes,
+        "fit_instructions": fit_instructions,
+        "model_kwargs": model_kwargs,
+        "phot_units": phot_units,
+        "filt_list": filt_list,
+        "params": tuple(params),
+        "sampled_params": sampled_params,
+        "massformed_factored": massformed_factored,
+        "massformed_ref": massformed_ref,
+        "massformed_param": massformed_param,
+        "n_generated": n_generated,
+        "n_physical": n_physical,
+        "physical_fraction": physical_fraction,
+        "z_range": z_range,
+        "has_derived": has_derived,
+        "derived_vars": derived_vars,
+    }
 
 
 # Worker-process globals initialised by init_worker()
@@ -878,7 +1002,7 @@ def fit_single(
     param_samples : ndarray of float, shape (n_sampled, n_samples), optional
         Sampled parameter grid. If ``None`` (default), the worker global
         ``shared_param_samples`` is used.
-    derived_atlas : ndarray of float, shape (n_samples, 8), optional
+    derived_atlas : ndarray of float, shape (n_samples, 9), optional
         Precomputed SFH derived quantities. If ``None`` (default), the
         worker global ``shared_derived_atlas`` is used.
     return_derived : bool, optional
@@ -1103,7 +1227,8 @@ def fit_single(
 
         if return_derived and derived_slice is not None:
             # Uniform SFH scaling shifts stellar/formed mass by +log10(S) and
-            # scales SFR by *S; ssfr, nsfr, age, tform, tquench are invariant.
+            # scales SFR by *S; ssfr, nsfr, age, tform, tquench, and
+            # mass_weighted_zmet are invariant.
             d_sub = derived_slice[chosen_idx].copy()
             if atlas_cfg.scale_models:
                 d_sub[:, _DERIVED_VAR_TO_IDX["stellar_mass"]] += log_scaling
@@ -1240,7 +1365,7 @@ def fit_object(
         Model photometry grid passed to `fit_single`. By default ``None``.
     param_samples : ndarray of float, shape (n_sampled, n_samples), optional
         Sampled parameter grid passed to `fit_single`. By default ``None``.
-    derived_atlas : ndarray of float, shape (n_samples, 8), optional
+    derived_atlas : ndarray of float, shape (n_samples, 9), optional
         Precomputed SFH derived array passed to `fit_single`. By default
         ``None``.
     spec_gen : `BagpipesSpecGenerator`, optional
@@ -1310,6 +1435,7 @@ def fit_object(
                 "samples2d": file["samples2d"][()],
                 "lnz": file["lnz"][()],
                 "lnz_err": file["lnz_err"][()],
+                "n_eff": float(file["n_eff"][()]) if "n_eff" in file else np.nan,
             }
             if "chisq_phot" in file:
                 results["chisq_phot"] = file["chisq_phot"][()]
@@ -1355,6 +1481,7 @@ def fit_object(
     row_data["input_redshift"] = z if z is not None else np.nan
     row_data["log_evidence"] = results["lnz"]
     row_data["log_evidence_err"] = results["lnz_err"]
+    row_data["n_eff"] = float(results.get("n_eff", np.nan))
 
     if full_catalogue and photometry_exists:
         row_data["chisq_phot"] = np.min(samples["chisq_phot"])
@@ -1518,6 +1645,7 @@ class AtlasFitter:
         self.seed = seed
         self.rng = np.random.default_rng(seed=seed)
         self.out_path = Path(out_path)
+        self.cat_path: Path | None = None
 
         self._process_fit_instructions()
 
@@ -1988,7 +2116,7 @@ class AtlasFitter:
         for var in self.vars:
             cols += [var + "_16", var + "_50", var + "_84"]
 
-        cols += ["input_redshift", "log_evidence", "log_evidence_err"]
+        cols += ["input_redshift", "log_evidence", "log_evidence_err", "n_eff"]
 
         if self.full_catalogue and self.photometry_exists:
             cols += ["chisq_phot", "n_bands"]
@@ -2014,6 +2142,7 @@ class AtlasFitter:
         index_list: list | None = None,
         parallel: int = 0,
         phot_units: str = "mujy",
+        min_n_eff: float | None = 10.0,
     ):
         """
         Fit a catalogue of sources using the model grid.
@@ -2066,9 +2195,10 @@ class AtlasFitter:
         run : str, optional
             The subfolder into which outputs will be saved, useful e.g.
             for fitting more than one model configuration to the same
-            data. Note that the posterior outputs are already saved into a
-            subfolder following the `bagpipes` convention of
-            ``{out_path} / pipes``. By default ``"."``.
+            data. Posterior files are saved under
+            ``{out_path}/pipes/posterior/{run}`` and the summary catalogue
+            is written to ``{out_path}/pipes/cats/{run}.fits``, matching
+            the `bagpipes` convention. By default ``"."``.
         analysis_function : callable, optional
             A function to be run on each completed fit. This function must
             take the fit object as its only argument. By default ``None``.
@@ -2098,6 +2228,11 @@ class AtlasFitter:
         phot_units : str, optional
             Units of the observed photometry returned by ``load_data``
             (``"mujy"`` or ``"ergscma"``). By default ``"mujy"``.
+        min_n_eff : float or None, optional
+            Threshold below which a single summary warning is emitted if
+            any fitted object has a finite Kish effective sample size
+            ``n_eff < min_n_eff``. Pass ``None`` (or ``<= 0``) to disable
+            the warning. By default ``10.0``.
 
         Raises
         ------
@@ -2332,4 +2467,22 @@ class AtlasFitter:
             )
 
         self.cat = Table(names=col_names, data=fit_data)
-        self.cat.write(self.out_path / f"{self.run}.fits", overwrite=self.overwrite)
+        if min_n_eff is not None and min_n_eff > 0.0 and self.n_objects > 0:
+            n_eff_vals = np.asarray(self.cat["n_eff"], dtype=float)
+            low_mask = np.isfinite(n_eff_vals) & (n_eff_vals < min_n_eff)
+            n_low = int(np.sum(low_mask))
+            if n_low > 0:
+                min_obs = float(np.min(n_eff_vals[low_mask]))
+                warnings.warn(
+                    f"{n_low}/{self.n_objects} object(s) have low effective "
+                    f"sample size n_eff < {min_n_eff:g} (minimum n_eff = "
+                    f"{min_obs:.2f}); consider increasing atlas density or "
+                    "widening priors.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+        cat_path = self.out_path / "pipes" / "cats" / f"{self.run}.fits"
+        cat_path.parent.mkdir(parents=True, exist_ok=True)
+        self.cat_path = cat_path
+        self.cat.write(cat_path, overwrite=self.overwrite)

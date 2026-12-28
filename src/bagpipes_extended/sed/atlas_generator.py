@@ -717,7 +717,7 @@ class AtlasGenerator:
             or ``"sobol"`` provide lower-discrepancy coverage than
             pseudorandom sampling. Default is ``"random"``.
         store_derived : bool, optional
-            If ``True``, compute and retain the 8 standard SFH derived
+            If ``True``, compute and retain the 9 standard SFH derived
             quantities for every model in ``self.derived_atlas``. Default
             is ``True``.
 

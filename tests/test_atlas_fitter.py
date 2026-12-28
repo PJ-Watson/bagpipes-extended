@@ -146,6 +146,7 @@ class TestAtlasFitterSuite:
         # Baseline variables
         base_fitter._setup_vars()
         assert "stellar_mass" in base_fitter.vars
+        assert "mass_weighted_zmet" in base_fitter.vars
         assert "redshift" in base_fitter.vars
         assert "UV_colour" not in base_fitter.vars  # Requires full_catalogue flag
 
@@ -154,7 +155,9 @@ class TestAtlasFitterSuite:
         assert "redshift_16" in colnames
         assert "redshift_50" in colnames
         assert "redshift_84" in colnames
+        assert "mass_weighted_zmet_50" in colnames
         assert "log_evidence" in colnames
+        assert "n_eff" in colnames
 
         # Full catalogue enabled tracking, no photometry
         base_fitter.full_catalogue = True
@@ -1300,7 +1303,7 @@ class TestAtlasFitterEdgeCases:
         assert keep_file.read_bytes() == b"keep"
         assert (post_root / "1.h5").is_file()
 
-        cat_path = out_path / "..fits"
+        cat_path = out_path / "pipes" / "cats" / "..fits"
         assert cat_path.is_file()
         cat = Table.read(cat_path)
         assert list(cat["#ID"]) == ["1"]
@@ -1371,7 +1374,7 @@ class TestAtlasFitterEdgeCases:
                 phot_units="ergscma",
             )
 
-        cat_path = out_path / "resume_run.fits"
+        cat_path = out_path / "pipes" / "cats" / "resume_run.fits"
         assert cat_path.is_file()
         cat_path.unlink()
         monkeypatch.setattr(af_mod, "worker_spec_gen", None)
@@ -1754,7 +1757,7 @@ class TestFilterListValidation:
                 n_posterior=20,
                 phot_units="ergscma",
             )
-            cat_default = Table.read(out_path / "default_run.fits")
+            cat_default = Table.read(out_path / "pipes" / "cats" / "default_run.fits")
 
             # Path objects match the string entries stored in the atlas
             fitter.fit_catalogue(
@@ -1765,7 +1768,7 @@ class TestFilterListValidation:
                 n_posterior=20,
                 phot_units="ergscma",
             )
-            cat_paths = Table.read(out_path / "path_run.fits")
+            cat_paths = Table.read(out_path / "pipes" / "cats" / "path_run.fits")
 
         np.testing.assert_allclose(
             cat_default["log_evidence"][0], cat_paths["log_evidence"][0], rtol=1e-12
@@ -1869,8 +1872,8 @@ class TestFilterListValidation:
                     full_catalogue=full_cat,
                     phot_units="ergscma",
                 )
-                cat_sub = Table.read(out_3b / f"{run_name}.fits")
-                cat_ref = Table.read(out_2b / f"{run_name}.fits")
+                cat_sub = Table.read(out_3b / "pipes" / "cats" / f"{run_name}.fits")
+                cat_ref = Table.read(out_2b / "pipes" / "cats" / f"{run_name}.fits")
                 np.testing.assert_allclose(
                     cat_sub["log_evidence"][0], cat_ref["log_evidence"][0], rtol=1e-12
                 )
@@ -2015,7 +2018,7 @@ class TestFilterListValidation:
                         phot_units="ergscma",
                     )
                 assert mock_norm.call_count == len(filt_list)
-                cat = Table.read(out_path / f"{run_name}.fits")
+                cat = Table.read(out_path / "pipes" / "cats" / f"{run_name}.fits")
                 rows = {str(r["#ID"]): r for r in cat}
                 for oid, idxs in obj_orders.items():
                     wavs = np.arange(len(idxs), dtype=np.float64) * 1000.0 + 4500.0
@@ -2120,3 +2123,372 @@ class TestFilterListValidation:
 
             af_mod._fit_object_task(("id_none", None, 1.0, None))
             assert mock_fit_obj.call_args.kwargs["band_indices"] is None
+
+
+class TestParityAndInspection:
+    """
+    Tests for `bagpipes 1.5.0` output parity, ``n_eff``, and atlas inspection.
+
+    Covers ``mass_weighted_zmet`` in ``_SFH_DERIVED_VARS`` (including
+    scaling invariance and legacy-atlas fallback), the
+    ``pipes/cats/<run>.fits`` output catalogue convention, ``n_eff``
+    exposure/resumption and low-``n_eff`` summary warnings, and
+    `inspect_atlas`.
+    """
+
+    def test_mass_weighted_zmet_derived_and_legacy_atlas_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify ``mass_weighted_zmet`` scaling invariance and legacy fallback.
+
+        Confirms that ``mass_weighted_zmet`` is included in
+        ``_SFH_DERIVED_VARS``, remains invariant under uniform SFH mass
+        scaling in `fit_single`, and that atlases missing
+        ``derived/mass_weighted_zmet`` cleanly fall back to SFH evaluation
+        to populate finite ``mass_weighted_zmet_50`` values.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        from astropy.table import Table
+
+        from bagpipes_extended.sed import _DERIVED_VAR_TO_IDX, _SFH_DERIVED_VARS
+        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+
+        assert "mass_weighted_zmet" in _SFH_DERIVED_VARS
+        assert len(_SFH_DERIVED_VARS) == 9
+
+        # Verify scaling invariance in fit_single
+        atlas = np.array([[1.0, 2.0]], dtype=np.float64)
+        param_samples = np.empty((0, 1), dtype=np.float64)
+        derived_atlas = np.full((1, len(_SFH_DERIVED_VARS)), 1.0, dtype=np.float64)
+        zmet_idx = _DERIVED_VAR_TO_IDX["mass_weighted_zmet"]
+        derived_atlas[0, zmet_idx] = 0.42
+        derived_atlas[0, _DERIVED_VAR_TO_IDX["stellar_mass"]] = 9.0
+        derived_atlas[0, _DERIVED_VAR_TO_IDX["formed_mass"]] = 9.1
+        derived_atlas[0, _DERIVED_VAR_TO_IDX["sfr"]] = 2.0
+
+        cfg = _AtlasConfig(
+            params=("exponential:massformed",),
+            sampled_params=(),
+            massformed_idx=0,
+            massformed_ref=9.0,
+            massformed_limits=(7.0, 12.0),
+            scale_models=True,
+        )
+        obs = np.array([[4500.0, 10.0, 0.1], [6500.0, 20.0, 0.1]], dtype=np.float64)
+        gal = _FastPhotGalaxy("z", obs, out_units="ergscma")
+        _, derived = fit_single(
+            gal,
+            atlas_cfg=cfg,
+            n_posterior=20,
+            rng_seed=5,
+            model_atlas=atlas,
+            param_samples=param_samples,
+            derived_atlas=derived_atlas,
+            return_derived=True,
+        )
+        assert derived is not None
+        np.testing.assert_allclose(derived["mass_weighted_zmet"], 0.42)
+        assert np.all(derived["stellar_mass"] > 9.5)
+
+        # Legacy atlas missing derived/mass_weighted_zmet falls back cleanly
+        filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
+        fi = {
+            "redshift": 0.5,
+            "exponential": {
+                "age": (0.2, 2.0),
+                "tau": 0.5,
+                "metallicity": 0.5,
+                "massformed": 9.5,
+            },
+            "dust": {"type": "Calzetti", "Av": 0.2},
+        }
+        legacy_derived = {
+            var: np.array([9.0, 9.2], dtype=np.float64)
+            for var in _SFH_DERIVED_VARS
+            if var != "mass_weighted_zmet"
+        }
+        legacy_atlas = np.array([[1e-18, 2e-18], [2e-18, 1e-18]], dtype=np.float64)
+        legacy_params = {"exponential:age": np.array([0.5, 1.5], dtype=np.float64)}
+        atlas_path = tmp_path / "atlas_legacy_derived.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            atlas_path, fi, filt_list, legacy_atlas, legacy_params, legacy_derived
+        )
+
+        out_path = tmp_path / "out_legacy_derived"
+        with AtlasFitter(fi, atlas_path, out_path, seed=3, overwrite=True) as fitter:
+            assert fitter.shared_derived_atlas is None
+            fitter.fit_catalogue(
+                IDs=["1"],
+                load_data=lambda _: np.array([[1e-18, 1e-19], [2e-18, 1e-19]]),
+                cat_filt_list=filt_list,
+                run="legacy_run",
+                n_posterior=10,
+                phot_units="ergscma",
+            )
+
+        cat = Table.read(out_path / "pipes" / "cats" / "legacy_run.fits")
+        assert np.isfinite(cat["mass_weighted_zmet_50"][0])
+        np.testing.assert_allclose(cat["mass_weighted_zmet_50"][0], 0.5, atol=1e-2)
+
+    def test_catalogue_path_pipes_cats_and_nested_run(self, tmp_path: Path) -> None:
+        """
+        Verify catalogue output is written under ``pipes/cats/<run>.fits``.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        from astropy.table import Table
+
+        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+
+        filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
+        fi = {
+            "redshift": 0.5,
+            "exponential": {"massformed": 9.5, "age": (0.1, 2.0)},
+        }
+        atlas = np.array([[1e-18, 2e-18], [2e-18, 1e-18]], dtype=np.float64)
+        params = {"exponential:age": np.array([0.5, 1.5], dtype=np.float64)}
+        derived = {
+            var: np.array([1.0, 2.0], dtype=np.float64) for var in _SFH_DERIVED_VARS
+        }
+        atlas_path = tmp_path / "atlas_nested.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            atlas_path, fi, filt_list, atlas, params, derived
+        )
+
+        out_path = tmp_path / "out_nested"
+        expected_cat = out_path / "pipes" / "cats" / "field_a" / "run1.fits"
+        with AtlasFitter(fi, atlas_path, out_path, seed=9, overwrite=True) as fitter:
+            fitter.fit_catalogue(
+                IDs=["1"],
+                load_data=lambda _: np.array([[1e-18, 1e-19], [2e-18, 1e-19]]),
+                cat_filt_list=filt_list,
+                run="field_a/run1",
+                n_posterior=10,
+                phot_units="ergscma",
+            )
+            assert fitter.cat_path == expected_cat
+
+        assert expected_cat.is_file()
+        assert list(Table.read(expected_cat)["#ID"]) == ["1"]
+
+    def test_n_eff_column_resume_and_low_n_eff_warning(self, tmp_path: Path) -> None:
+        """
+        Verify ``n_eff`` persistence, legacy resume, and low-``n_eff`` warning.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        import warnings
+
+        import h5py
+        from astropy.table import Table
+
+        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+
+        filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
+        fi = {
+            "redshift": 0.5,
+            "exponential": {
+                "age": (0.2, 2.0),
+                "tau": 0.5,
+                "metallicity": 0.5,
+                "massformed": 9.5,
+            },
+            "dust": {"type": "Calzetti", "Av": 0.2},
+        }
+        atlas = np.array([[1e-18, 2e-18], [2e-18, 1e-18]], dtype=np.float64)
+        params = {"exponential:age": np.array([0.5, 1.5], dtype=np.float64)}
+        derived = {
+            var: np.array([9.0, 9.2], dtype=np.float64) for var in _SFH_DERIVED_VARS
+        }
+        atlas_path = tmp_path / "atlas_neff.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            atlas_path, fi, filt_list, atlas, params, derived
+        )
+        out_path = tmp_path / "out_neff"
+        obs = np.array([[1e-18, 1e-19], [2e-18, 1e-19]], dtype=np.float64)
+
+        # Low n_eff (< 10) emits a single summary warning for the whole catalogue
+        with AtlasFitter(fi, atlas_path, out_path, seed=11, overwrite=True) as fitter:
+            with pytest.warns(UserWarning, match="2/2 object\\(s\\) have low"):
+                fitter.fit_catalogue(
+                    IDs=["1", "2"],
+                    load_data=lambda _: obs,
+                    cat_filt_list=filt_list,
+                    run="neff_warn",
+                    n_posterior=10,
+                    phot_units="ergscma",
+                    min_n_eff=10.0,
+                )
+
+        cat_path = out_path / "pipes" / "cats" / "neff_warn.fits"
+        cat1 = Table.read(cat_path)
+        n_eff_1 = float(cat1["n_eff"][0])
+        assert np.isfinite(n_eff_1) and 0.0 < n_eff_1 <= 2.0
+
+        # Suppressing warning with min_n_eff=None or threshold <= n_eff
+        cat_path.unlink()
+        with AtlasFitter(fi, atlas_path, out_path, seed=11, overwrite=False) as fitter:
+            with warnings.catch_warnings(record=True) as caught_none:
+                warnings.simplefilter("always")
+                fitter.fit_catalogue(
+                    IDs=["1", "2"],
+                    load_data=lambda _: obs,
+                    cat_filt_list=filt_list,
+                    run="neff_warn",
+                    n_posterior=10,
+                    phot_units="ergscma",
+                    min_n_eff=None,
+                )
+            assert not [
+                w for w in caught_none if "low effective sample size" in str(w.message)
+            ]
+
+            # Resuming preserves n_eff from existing HDF5
+            cat_resumed = Table.read(cat_path)
+            np.testing.assert_allclose(cat_resumed["n_eff"][0], n_eff_1, rtol=1e-12)
+
+            cat_path.unlink()
+            with warnings.catch_warnings(record=True) as caught_low_thresh:
+                warnings.simplefilter("always")
+                fitter.fit_catalogue(
+                    IDs=["1", "2"],
+                    load_data=lambda _: obs,
+                    cat_filt_list=filt_list,
+                    run="neff_warn",
+                    n_posterior=10,
+                    phot_units="ergscma",
+                    min_n_eff=0.5,
+                )
+            assert not [
+                w
+                for w in caught_low_thresh
+                if "low effective sample size" in str(w.message)
+            ]
+
+        # Resuming a legacy HDF5 without n_eff yields NaN
+        legacy_h5_dir = out_path / "pipes" / "posterior" / "neff_legacy"
+        legacy_h5_dir.mkdir(parents=True)
+        with h5py.File(legacy_h5_dir / "1.h5", "w") as h5f:
+            h5f.create_dataset("samples2d", data=np.array([[0.5], [0.5], [1.5]]))
+            h5f.create_dataset("lnz", data=10.0)
+            h5f.create_dataset("lnz_err", data=0.2)
+
+        with AtlasFitter(fi, atlas_path, out_path, seed=11, overwrite=False) as fitter:
+            fitter.fit_catalogue(
+                IDs=["1"],
+                load_data=lambda _: obs,
+                cat_filt_list=filt_list,
+                run="neff_legacy",
+                n_posterior=3,
+                phot_units="ergscma",
+            )
+            assert np.isnan(fitter.cat["n_eff"][0])
+        cat_legacy = Table.read(out_path / "pipes" / "cats" / "neff_legacy.fits")
+        assert np.ma.is_masked(cat_legacy["n_eff"][0]) or np.isnan(
+            cat_legacy["n_eff"][0]
+        )
+
+    def test_inspect_atlas_metadata_and_errors(self, tmp_path: Path) -> None:
+        """
+        Verify `inspect_atlas` metadata extraction and path error handling.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        import h5py
+
+        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+        from bagpipes_extended.sed.atlas_fitter import inspect_atlas
+
+        filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
+        fi_factored = {
+            "redshift": (0.2, 1.5),
+            "exponential": {"massformed": (8.0, 12.0), "age": (0.1, 2.0)},
+        }
+        atlas_f32 = np.array([[1e-18, 2e-18], [2e-18, 1e-18]], dtype=np.float32)
+        params_factored = {
+            "redshift": np.array([0.4, 1.2], dtype=np.float64),
+            "exponential:age": np.array([0.5, 1.5], dtype=np.float64),
+        }
+        derived = {
+            var: np.array([9.0, 9.5], dtype=np.float64) for var in _SFH_DERIVED_VARS
+        }
+
+        factored_path = tmp_path / "atlas_inspect_factored.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            factored_path,
+            fi_factored,
+            filt_list,
+            atlas_f32,
+            params_factored,
+            derived,
+            phot_units="mujy",
+            massformed_factored=True,
+            massformed_ref=10.0,
+            massformed_param="exponential:massformed",
+        )
+        with h5py.File(factored_path, "a") as h5f:
+            h5f.attrs["n_generated"] = 4
+            h5f.attrs["n_physical"] = 2
+            h5f.attrs["physical_fraction"] = 0.5
+
+        info = inspect_atlas(factored_path)
+        assert info["path"] == factored_path
+        assert info["n_samples"] == 2
+        assert info["n_bands"] == 2
+        assert info["atlas_dtype"] == np.dtype(np.float32)
+        assert info["atlas_nbytes"] == atlas_f32.nbytes
+        assert info["phot_units"] == "mujy"
+        assert info["filt_list"] == tuple(filt_list)
+        assert info["massformed_factored"] is True
+        assert info["massformed_ref"] == 10.0
+        assert info["massformed_param"] == "exponential:massformed"
+        assert info["n_generated"] == 4
+        assert info["n_physical"] == 2
+        assert info["physical_fraction"] == 0.5
+        assert info["z_range"] == (0.4, 1.2)
+        assert info["has_derived"] is True
+        assert set(info["derived_vars"]) == set(_SFH_DERIVED_VARS)
+        assert set(info["sampled_params"]) == {"redshift", "exponential:age"}
+
+        # Minimal unfactored atlas missing optional attributes and derived group
+        fi_fixed = {
+            "redshift": 0.5,
+            "exponential": {"massformed": 9.5, "age": (0.1, 2.0)},
+        }
+        minimal_path = tmp_path / "atlas_inspect_minimal.h5"
+        with h5py.File(minimal_path, "w") as h5f:
+            h5f.attrs["fit_instructions"] = str(fi_fixed)
+            h5f.attrs["model_kwargs"] = str({"phot_units": "ergscma"})
+            h5f.create_dataset("exponential:age", data=np.array([0.5, 1.5]))
+            h5f.create_dataset("model_atlas", data=atlas_f32.astype(np.float64))
+
+        min_info = inspect_atlas(minimal_path)
+        assert min_info["massformed_factored"] is False
+        assert min_info["massformed_ref"] is None
+        assert min_info["massformed_param"] is None
+        assert min_info["n_generated"] is None
+        assert min_info["n_physical"] == 2
+        assert min_info["physical_fraction"] is None
+        assert min_info["filt_list"] is None
+        assert min_info["z_range"] is None
+        assert min_info["has_derived"] is False
+        assert min_info["derived_vars"] == ()
+
+        with pytest.raises(FileNotFoundError, match="Atlas file not found"):
+            inspect_atlas(tmp_path / "missing_atlas.h5")
+        with pytest.raises(IsADirectoryError, match="got directory"):
+            inspect_atlas(tmp_path)

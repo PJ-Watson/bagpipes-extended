@@ -13,6 +13,7 @@ _SFH_DERIVED_VARS = (
     "mass_weighted_age",
     "tform",
     "tquench",
+    "mass_weighted_zmet",
 )
 _SFH_DERIVED_SET = set(_SFH_DERIVED_VARS)
 _DERIVED_VAR_TO_IDX = {name: i for i, name in enumerate(_SFH_DERIVED_VARS)}
