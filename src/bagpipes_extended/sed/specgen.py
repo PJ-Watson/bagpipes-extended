@@ -89,17 +89,31 @@ def _get_veldisp_kernel(veldisp: float) -> tuple[int, NDArray[np.float64]]:
     Parameters
     ----------
     veldisp : float
-        Velocity dispersion in km/s.
+        Velocity dispersion in km/s. When ``veldisp == 0``, an identity
+        delta kernel ``(0, np.array([1.0]))`` is returned (no broadening).
 
     Returns
     -------
     k_size : int
         Half-width of the convolution kernel in pixels.
     kernel : ndarray of float64, shape (2 * k_size + 1,)
-        Trapezoid-normalised Gaussian kernel.
+        Trapezoid-normalised Gaussian kernel (or ``[1.0]`` when
+        ``veldisp == 0`` or underflows).
+
+    Raises
+    ------
+    ValueError
+        If ``veldisp`` is negative.
     """
+    if veldisp < 0.0:
+        raise ValueError(f"`veldisp` must be non-negative, got {veldisp}.")
+    if veldisp == 0.0:
+        return 0, np.array([1.0], dtype=np.float64)
+
     vres = 3e5 / config.R_spec / 2.0
     sigma_pix = veldisp / vres
+    if sigma_pix**2 == 0.0:
+        return 0, np.array([1.0], dtype=np.float64)
     k_size = 4 * int(sigma_pix + 1)
     x_k = np.arange(-k_size, k_size + 1)
     kernel = np.exp(-(x_k**2) / (2.0 * sigma_pix**2))
@@ -1012,12 +1026,15 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         resampling stage.
         """
         veldisp_kernel = None
-        if "veldisp" in model_comp:
-            veldisp = model_comp["veldisp"]
-            if getattr(self, "_cached_veldisp", None) != veldisp:
-                self._cached_veldisp = veldisp
-                self._cached_veldisp_kernel = _get_veldisp_kernel(veldisp)
-            veldisp_kernel = self._cached_veldisp_kernel
+        veldisp = model_comp.get("veldisp")
+        if veldisp is not None:
+            if veldisp < 0.0:
+                raise ValueError(f"`veldisp` must be non-negative, got {veldisp}.")
+            if veldisp > 0.0:
+                if getattr(self, "_cached_veldisp", None) != veldisp:
+                    self._cached_veldisp = veldisp
+                    self._cached_veldisp_kernel = _get_veldisp_kernel(veldisp)
+                veldisp_kernel = self._cached_veldisp_kernel
 
         r_curve_wavs = None
         r_curve_kernel = None
@@ -1410,6 +1427,8 @@ class BagpipesSpecGenerator(object):
             comp_vd = self.model_components.get("veldisp")
             if comp_vd is not None and not isinstance(comp_vd, tuple):
                 veldisp = float(comp_vd)
+        if veldisp is not None and veldisp < 0.0:
+            raise ValueError(f"`veldisp` must be non-negative, got {veldisp}.")
         veldisp_kernel = (
             _get_veldisp_kernel(veldisp)
             if (veldisp is not None and veldisp > 0.0)

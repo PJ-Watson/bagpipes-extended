@@ -2,6 +2,7 @@
 Unit tests for `bagpipes_extended.sed.specgen`.
 """
 
+import warnings
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,11 @@ import numpy as np
 import pytest
 from bagpipes import config
 
-from bagpipes_extended.sed.specgen import BagpipesSpecGenerator, ExtendedModelGalaxy
+from bagpipes_extended.sed.specgen import (
+    BagpipesSpecGenerator,
+    ExtendedModelGalaxy,
+    _get_veldisp_kernel,
+)
 
 _HA_LINE = "H  1  6562.80A"
 _OIII_LINE = "O  3  5006.84A"
@@ -742,3 +747,150 @@ def test_galaxies_lazy_derived_quantities_and_invalidation() -> None:
     assert sfh.tform90 != t90_a
     assert sfh.sfr10 != sfr10_a
     assert sfh.sfr100 != sfr100_a
+
+
+class TestVeldispGuard:
+    """
+    Tests for guarding zero and negative ``veldisp`` values.
+    """
+
+    @pytest.mark.parametrize("veldisp", [0.0, 0, 1e-200])
+    def test_get_veldisp_kernel_zero_and_underflow(self, veldisp: float) -> None:
+        """
+        Verify zero and underflowing ``veldisp`` return an identity kernel.
+
+        Parameters
+        ----------
+        veldisp : float
+            Velocity dispersion in km/s to pass to `_get_veldisp_kernel`.
+        """
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            k_size, kernel = _get_veldisp_kernel(veldisp)
+
+        assert k_size == 0
+        assert kernel.dtype == np.float64
+        np.testing.assert_array_equal(kernel, np.array([1.0], dtype=np.float64))
+
+    def test_get_veldisp_kernel_negative_raises(self) -> None:
+        """
+        Verify negative ``veldisp`` raises ``ValueError``.
+        """
+        with pytest.raises(ValueError, match="non-negative"):
+            _get_veldisp_kernel(-10.0)
+
+    @pytest.mark.parametrize("veldisp", [0.0, 0])
+    def test_model_galaxy_veldisp_zero_matches_omitted(
+        self, base_nebular_model: dict[str, Any], veldisp: float
+    ) -> None:
+        """
+        Verify ``ExtendedModelGalaxy`` handles ``veldisp=0`` without warnings.
+
+        Parameters
+        ----------
+        base_nebular_model : dict
+            Star-forming nebular model fixture.
+        veldisp : float
+            Zero velocity dispersion value to test (float or int).
+        """
+        spec_wavs = np.arange(9500.0, 10200.0, 5.0)
+        model_omitted = deepcopy(base_nebular_model)
+        model_zero = deepcopy(base_nebular_model)
+        model_zero["veldisp"] = veldisp
+
+        gal_omitted = ExtendedModelGalaxy(deepcopy(model_omitted), spec_wavs=spec_wavs)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            gal_zero = ExtendedModelGalaxy(deepcopy(model_zero), spec_wavs=spec_wavs)
+
+        assert np.all(np.isfinite(gal_zero.spectrum[:, 1]))
+        np.testing.assert_allclose(
+            gal_zero.spectrum[:, 1],
+            gal_omitted.spectrum[:, 1],
+            rtol=1e-12,
+            atol=0.0,
+        )
+
+    def test_model_galaxy_veldisp_toggle_and_negative(
+        self, base_nebular_model: dict[str, Any]
+    ) -> None:
+        """
+        Verify toggling ``veldisp`` avoids stale cached kernels and rejects negatives.
+
+        Parameters
+        ----------
+        base_nebular_model : dict
+            Star-forming nebular model fixture.
+        """
+        spec_wavs = np.arange(9500.0, 10200.0, 5.0)
+        model_base = deepcopy(base_nebular_model)
+        model_broad = deepcopy(base_nebular_model)
+        model_broad["veldisp"] = 150.0
+        model_zero = deepcopy(base_nebular_model)
+        model_zero["veldisp"] = 0.0
+        model_neg = deepcopy(base_nebular_model)
+        model_neg["veldisp"] = -25.0
+
+        gal_ref = ExtendedModelGalaxy(deepcopy(model_base), spec_wavs=spec_wavs)
+        unbroadened = gal_ref.spectrum[:, 1].copy()
+
+        gal = ExtendedModelGalaxy(deepcopy(model_broad), spec_wavs=spec_wavs)
+        broadened = gal.spectrum[:, 1].copy()
+        assert not np.allclose(broadened, unbroadened, rtol=1e-6, atol=0.0)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            gal.update(deepcopy(model_zero))
+        np.testing.assert_allclose(
+            gal.spectrum[:, 1], unbroadened, rtol=1e-12, atol=0.0
+        )
+
+        gal.update(deepcopy(model_broad))
+        np.testing.assert_allclose(gal.spectrum[:, 1], broadened, rtol=1e-12, atol=0.0)
+
+        with pytest.raises(ValueError, match="non-negative"):
+            gal.update(deepcopy(model_neg))
+
+    def test_specgen_veldisp_zero_and_negative(
+        self, base_nebular_model: dict[str, Any]
+    ) -> None:
+        """
+        Verify ``BagpipesSpecGenerator`` handles zero and negative ``veldisp``.
+
+        Parameters
+        ----------
+        base_nebular_model : dict
+            Star-forming nebular model fixture.
+        """
+        spec_wavs = np.arange(9500.0, 10200.0, 5.0)
+        gen_none = BagpipesSpecGenerator(
+            fit_instructions=deepcopy(base_nebular_model),
+            veldisp=None,
+            spec_wavs=spec_wavs,
+        )
+        gen_zero = BagpipesSpecGenerator(
+            fit_instructions=deepcopy(base_nebular_model),
+            veldisp=0.0,
+            spec_wavs=spec_wavs,
+        )
+
+        spec_none = gen_none.sample_spec([])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            spec_zero = gen_zero.sample_spec([])
+        np.testing.assert_allclose(spec_zero, spec_none, rtol=1e-12, atol=0.0)
+
+        _, line_dict = gen_none.sample_spec([], return_line_fluxes=True)
+        z = float(base_nebular_model["redshift"])
+        em_none = gen_none.gen_emline_spectra(
+            line_dict, z, lines=_HA_LINE, veldisp=None
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            em_zero = gen_zero.gen_emline_spectra(
+                line_dict, z, lines=_HA_LINE, veldisp=0.0
+            )
+        np.testing.assert_allclose(em_zero, em_none, rtol=1e-12, atol=0.0)
+
+        with pytest.raises(ValueError, match="non-negative"):
+            gen_zero.gen_emline_spectra(line_dict, z, lines=_HA_LINE, veldisp=-5.0)
