@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "bagpipes-extended"
 dynamic = ["version"]
 authors = [
-  { name="Peter J. Watson", email="peter.watson+BE@inaf.it" },
+  { name="Peter J. Watson", email="peter.watson@oca.eu" },
 ]
 description = "Extensions to bagpipes (Carnall+18)."
 readme = "README.md"
@@ -21,6 +21,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Programming Language :: Cython",
 ]
 dependencies = [
@@ -47,6 +48,12 @@ grizli = ["grizli"]
 
 [tool.setuptools.exclude-package-data]
 "*" = ["*.pyx", "*.c"]
+
+[tool.cibuildwheel]
+build = "cp311-* cp312-* cp313-* cp314-*"
+skip = ["*-win32", "*-manylinux_i686", "*-musllinux_*", "*t-*"]
+test-groups = ["test"]
+test-command = "pytest {project}/tests/test_c_utils.py {project}/tests/test_extensions.py -v"
 
 [tool.black]
 line-length = 88
