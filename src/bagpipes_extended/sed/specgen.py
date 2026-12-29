@@ -330,7 +330,7 @@ class ExtendedSFH(BagpipesSFH):
     An extended version of `bagpipes.star_formation_history`.
     """
 
-    def update(self, model_components: dict, fast_spec_only: bool = False):
+    def update(self, model_components: dict):
         """
         Update the SFH.
 
@@ -338,10 +338,6 @@ class ExtendedSFH(BagpipesSFH):
         ----------
         model_components : dict
             The new components of the model galaxy.
-        fast_spec_only : bool, optional
-            Only perform the operations necessary to generate a model
-            spectrum (i.e. do not calculate derived quantities). By
-            default False.
         """
 
         self.model_components = model_components
@@ -607,7 +603,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         self._em_lines: NDArray[np.float64] | None = None
 
         self.model_comp = model_components
-        self.sfh.update(model_components, fast_spec_only)
+        self.sfh.update(model_components)
         if self.agn_dust_atten:
             self.agn_dust_atten.update(model_components["agn_dust"])
 
@@ -768,7 +764,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
                     if isinstance(val, dict):
                         val["metallicity"] = nebular_metallicity
 
-                self.neb_sfh.update(neb_comp, fast_spec_only)
+                self.neb_sfh.update(neb_comp)
                 grid = self.neb_sfh.ceh.grid
 
             logU = neb_comp_in["logU"]
@@ -1084,7 +1080,7 @@ def air_to_vac(wavelength: ArrayLike) -> ArrayLike:
     return wav
 
 
-class BagpipesSpecGenerator(object):
+class BagpipesSpecGenerator:
     """
     Class for generating spectra using bagpipes model galaxies.
 
@@ -1093,12 +1089,13 @@ class BagpipesSpecGenerator(object):
     fit_instructions : dict
         A dictionary containing information about the model to be
         generated.
-    veldisp : float, optional
-        The velocity dispersion of the model galaxy in km/s. By default
-        ``veldisp=500``.
-    spec_wavs : np.ndarray[float] | None, optional
+    veldisp : float or None, optional
+        The velocity dispersion of the model galaxy in km/s. If ``None``
+        (default), no velocity dispersion override is applied to
+        ``fit_instructions``.
+    spec_wavs : ndarray of float or None, optional
         The wavelengths onto which the spectrum will be resampled (in
-        Angstroms), by default ``np.arange(1e4, 2.3e4, 22.5)``.
+        Angstroms). By default ``None``.
     **model_kwargs : dict, optional
         Any additional keyword arguments to pass to
         `~bagpipes_extended.sed.specgen.ExtendedModelGalaxy`.
@@ -1108,7 +1105,7 @@ class BagpipesSpecGenerator(object):
         self,
         fit_instructions: dict,
         veldisp: float | None = None,
-        spec_wavs: np.ndarray[float] | None = None,
+        spec_wavs: NDArray[np.floating] | None = None,
         **model_kwargs,
     ):
 
@@ -1145,7 +1142,6 @@ class BagpipesSpecGenerator(object):
         self.model_kwargs = model_kwargs
 
         self.model_gal = None
-        self._phot_out: np.ndarray | None = None
         self._wavelengths: NDArray[np.float64] | None = None
         self._igm: igm | None = None
 

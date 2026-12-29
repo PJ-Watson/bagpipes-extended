@@ -1068,7 +1068,7 @@ def _compute_posterior_derived(
 
         for j in range(n_uniq):
             comps = spec_gen.update_model_components(uniq_samples[j])
-            sfh.update(comps, fast_spec_only=False)
+            sfh.update(comps)
             if sfh.unphysical:
                 for v in sfh_vars:
                     uniq_derived[v][j] = np.nan
