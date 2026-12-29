@@ -19,6 +19,81 @@ ctypedef fused MODEL_t:
     np.float64_t
 
 
+cdef tuple _prepare_obs_arrays(size_t J, obs, inv_sig_sq):
+    """
+    Convert and validate 1D observation and inverse-variance arrays.
+    """
+    cdef np.ndarray[DTYPE_t, ndim=1] obs_arr = np.ascontiguousarray(obs, dtype=DTYPE)
+    cdef np.ndarray[DTYPE_t, ndim=1] inv_sig_sq_arr = np.ascontiguousarray(
+        inv_sig_sq, dtype=DTYPE
+    )
+
+    if obs_arr.ndim != 1 or inv_sig_sq_arr.ndim != 1:
+        raise ValueError("`obs` and `inv_sig_sq` must be 1D arrays.")
+
+    if obs_arr.shape[0] != J or inv_sig_sq_arr.shape[0] != J:
+        raise ValueError(
+            f"Dimension mismatch: `models` has {J} observations, "
+            f"`obs` has {obs_arr.shape[0]}, `inv_sig_sq` has {inv_sig_sq_arr.shape[0]}."
+        )
+
+    return obs_arr, inv_sig_sq_arr
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+@cython.nonecheck(False)
+cdef DTYPE_t _prepare_obs_weights(
+    size_t J,
+    const DTYPE_t* obs_ptr,
+    const DTYPE_t* inv_sig_sq_ptr,
+    DTYPE_t* obs_weighted_ptr,
+) noexcept nogil:
+    """
+    Populate weighted observations and return the weighted observation norm.
+    """
+    cdef size_t j
+    cdef DTYPE_t w_obs
+    cdef DTYPE_t obs_norm_sq = 0.0
+
+    for j in range(J):
+        w_obs = obs_ptr[j] * inv_sig_sq_ptr[j]
+        obs_weighted_ptr[j] = w_obs
+        obs_norm_sq += obs_ptr[j] * w_obs
+
+    return obs_norm_sq
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+@cython.nonecheck(False)
+cdef inline void _accum_row_linear_stats(
+    const MODEL_t* model_row,
+    size_t J,
+    const DTYPE_t* obs_weighted_ptr,
+    const DTYPE_t* inv_sig_sq_ptr,
+    DTYPE_t* num_out,
+    DTYPE_t* denom_out,
+) noexcept nogil:
+    """
+    Accumulate weighted inner product and model norm for one model row.
+    """
+    cdef size_t j
+    cdef DTYPE_t m_val
+    cdef DTYPE_t current_num = 0.0
+    cdef DTYPE_t current_denom = 0.0
+
+    for j in range(J):
+        m_val = <DTYPE_t>model_row[j]
+        current_num += m_val * obs_weighted_ptr[j]
+        current_denom += m_val * m_val * inv_sig_sq_ptr[j]
+
+    num_out[0] = current_num
+    denom_out[0] = current_denom
+
+
 @cython.boundscheck(False)
 @cython.wraparound(False)
 @cython.cdivision(True)
@@ -88,19 +163,9 @@ def calc_scaling_and_chisq(
     cdef size_t I = models.shape[0]
     cdef size_t J = models.shape[1]
 
-    cdef np.ndarray[DTYPE_t, ndim=1] obs_arr = np.ascontiguousarray(obs, dtype=DTYPE)
-    cdef np.ndarray[DTYPE_t, ndim=1] inv_sig_sq_arr = np.ascontiguousarray(
-        inv_sig_sq, dtype=DTYPE
-    )
-
-    if obs_arr.ndim != 1 or inv_sig_sq_arr.ndim != 1:
-        raise ValueError("`obs` and `inv_sig_sq` must be 1D arrays.")
-
-    if obs_arr.shape[0] != J or inv_sig_sq_arr.shape[0] != J:
-        raise ValueError(
-            f"Dimension mismatch: `models` has {J} observations, "
-            f"`obs` has {obs_arr.shape[0]}, `inv_sig_sq` has {inv_sig_sq_arr.shape[0]}."
-        )
+    cdef np.ndarray[DTYPE_t, ndim=1] obs_arr
+    cdef np.ndarray[DTYPE_t, ndim=1] inv_sig_sq_arr
+    obs_arr, inv_sig_sq_arr = _prepare_obs_arrays(J, obs, inv_sig_sq)
 
     if scale_models and a_lo > a_hi:
         raise ValueError(f"Invalid scaling bounds: a_lo ({a_lo}) > a_hi ({a_hi}).")
@@ -138,24 +203,24 @@ def calc_scaling_and_chisq(
     cdef const MODEL_t* model_row
     cdef size_t i, j
     cdef DTYPE_t obs_norm_sq = 0.0
-    cdef DTYPE_t w_obs, m_val, diff, current_num, current_denom, a_val, a_c, d_a, chi2_val
+    cdef DTYPE_t m_val, diff, current_num, current_denom, a_val, a_c, d_a, chi2_val
 
     if scale_models:
         with nogil:
-            for j in range(J):
-                w_obs = obs_ptr[j] * inv_sig_sq_ptr[j]
-                obs_weighted_ptr[j] = w_obs
-                obs_norm_sq += obs_ptr[j] * w_obs
+            obs_norm_sq = _prepare_obs_weights(
+                J, obs_ptr, inv_sig_sq_ptr, obs_weighted_ptr
+            )
 
             for i in range(I):
                 model_row = models_ptr + i * J
-                current_num = 0.0
-                current_denom = 0.0
-
-                for j in range(J):
-                    m_val = <DTYPE_t>model_row[j]
-                    current_num += m_val * obs_weighted_ptr[j]
-                    current_denom += m_val * m_val * inv_sig_sq_ptr[j]
+                _accum_row_linear_stats(
+                    model_row,
+                    J,
+                    obs_weighted_ptr,
+                    inv_sig_sq_ptr,
+                    &current_num,
+                    &current_denom,
+                )
 
                 if current_denom > 0.0 and current_num > 0.0:
                     a_val = current_num / current_denom
@@ -195,3 +260,105 @@ def calc_scaling_and_chisq(
                 denom_ptr[i] = current_denom
 
     return a_star, chisq, denom
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+@cython.nonecheck(False)
+def calc_linear_stats(
+    const MODEL_t[:, ::1] models,
+    obs,
+    inv_sig_sq,
+):
+    """
+    Calculate linear projection statistics for joint scaling likelihoods.
+
+    Computes ``num[i] = sum_j m_ij * obs_j * inv_sig_sq_j``,
+    ``denom[i] = sum_j m_ij**2 * inv_sig_sq_j``, and
+    ``obs_norm_sq = sum_j obs_j**2 * inv_sig_sq_j`` in a single pass over
+    ``models`` using ``float64`` accumulation. Models may be ``float32``
+    or ``float64``.
+
+    Parameters
+    ----------
+    models : 2D `~np.ndarray`
+        An array of shape (N, M), for N models and M observations, with
+        dtype ``float32`` or ``float64`` (C-contiguous).
+    obs : 1D array-like
+        A 1D array containing M observations (converted to ``float64``).
+    inv_sig_sq : 1D array-like
+        A 1D array containing the inverse squared uncertainties for each
+        of the M observations (converted to ``float64``).
+
+    Returns
+    -------
+    num : 1D `~np.ndarray`
+        Weighted inner products ``sum_j m_ij * obs_j / sigma_j**2``, of
+        shape (N,) and dtype ``float64``.
+    denom : 1D `~np.ndarray`
+        Weighted model norms ``sum_j m_ij**2 / sigma_j**2``, of shape (N,)
+        and dtype ``float64``.
+    obs_norm_sq : float
+        Weighted observation norm ``sum_j obs_j**2 / sigma_j**2``.
+
+    Raises
+    ------
+    ValueError
+        If ``obs`` or ``inv_sig_sq`` is not 1D or if array dimensions do
+        not match ``models``.
+    """
+    cdef size_t I = models.shape[0]
+    cdef size_t J = models.shape[1]
+
+    cdef np.ndarray[DTYPE_t, ndim=1] obs_arr
+    cdef np.ndarray[DTYPE_t, ndim=1] inv_sig_sq_arr
+    obs_arr, inv_sig_sq_arr = _prepare_obs_arrays(J, obs, inv_sig_sq)
+
+    cdef np.ndarray[DTYPE_t, ndim=1] num = np.empty(I, dtype=DTYPE)
+    cdef np.ndarray[DTYPE_t, ndim=1] denom = np.empty(I, dtype=DTYPE)
+    cdef DTYPE_t obs_norm_sq = 0.0
+
+    if J == 0:
+        num.fill(0.0)
+        denom.fill(0.0)
+        return num, denom, 0.0
+
+    cdef DTYPE_t[::1] obs_view = obs_arr
+    cdef DTYPE_t[::1] inv_sig_sq_view = inv_sig_sq_arr
+    cdef const DTYPE_t* obs_ptr = &obs_view[0]
+    cdef const DTYPE_t* inv_sig_sq_ptr = &inv_sig_sq_view[0]
+
+    cdef np.ndarray[DTYPE_t, ndim=1] obs_weighted = np.empty(J, dtype=DTYPE)
+    cdef DTYPE_t[::1] obs_weighted_view = obs_weighted
+    cdef DTYPE_t* obs_weighted_ptr = &obs_weighted_view[0]
+
+    with nogil:
+        obs_norm_sq = _prepare_obs_weights(
+            J, obs_ptr, inv_sig_sq_ptr, obs_weighted_ptr
+        )
+
+    if I == 0:
+        return num, denom, float(obs_norm_sq)
+
+    cdef DTYPE_t[::1] num_view = num
+    cdef DTYPE_t[::1] denom_view = denom
+    cdef const MODEL_t* models_ptr = &models[0, 0]
+    cdef DTYPE_t* num_ptr = &num_view[0]
+    cdef DTYPE_t* denom_ptr = &denom_view[0]
+    cdef const MODEL_t* model_row
+    cdef size_t i
+
+    with nogil:
+        for i in range(I):
+            model_row = models_ptr + i * J
+            _accum_row_linear_stats(
+                model_row,
+                J,
+                obs_weighted_ptr,
+                inv_sig_sq_ptr,
+                num_ptr + i,
+                denom_ptr + i,
+            )
+
+    return num, denom, float(obs_norm_sq)

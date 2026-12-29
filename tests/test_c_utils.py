@@ -409,3 +409,70 @@ class TestEdgeCasesAndValidation:
             array_ops.calc_scaling_and_chisq(
                 b_models, b_obs, b_inv, scale_models=True, a_lo=1.5, a_hi=0.5
             )
+
+
+class TestCalcLinearStats:
+    """
+    Tests for `bagpipes_extended.c_utils.calc_linear_stats`.
+
+    Checks numerical accuracy for both ``float32`` and ``float64`` model
+    arrays, negative observations, empty arrays, and input validation.
+    """
+
+    @pytest.mark.parametrize("model_dtype", [np.float64, np.float32])
+    def test_matches_numpy_reference(self, model_dtype: type) -> None:
+        """
+        Verify ``calc_linear_stats`` matches a ``float64`` NumPy baseline.
+
+        Parameters
+        ----------
+        model_dtype : type
+            Floating-point dtype for the input model array.
+        """
+        rng = np.random.default_rng(seed=31)
+        models = rng.uniform(1e-20, 5e-18, size=(40, 6)).astype(model_dtype)
+        obs = rng.uniform(-2e-18, 4e-18, size=6).astype(np.float64)
+        inv_sig_sq = rng.uniform(1e35, 1e37, size=6).astype(np.float64)
+
+        num, denom, obs_norm_sq = array_ops.calc_linear_stats(models, obs, inv_sig_sq)
+
+        m64 = models.astype(np.float64)
+        expected_num = np.sum(m64 * obs[None, :] * inv_sig_sq[None, :], axis=1)
+        expected_denom = np.sum(m64 * m64 * inv_sig_sq[None, :], axis=1)
+        expected_obs_norm = float(np.sum(obs * obs * inv_sig_sq))
+
+        assert num.dtype == np.float64
+        assert denom.dtype == np.float64
+        assert isinstance(obs_norm_sq, float)
+        np.testing.assert_allclose(num, expected_num, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(denom, expected_denom, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(obs_norm_sq, expected_obs_norm, rtol=1e-12)
+
+    def test_empty_and_validation_errors(self) -> None:
+        """
+        Verify empty-shape handling and input validation errors.
+        """
+        # Zero models, non-empty observations
+        m_zero_rows = np.empty((0, 3), dtype=np.float64)
+        obs = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+        inv_sig = np.array([1.0, 0.5, 2.0], dtype=np.float64)
+        num, denom, obs_norm = array_ops.calc_linear_stats(m_zero_rows, obs, inv_sig)
+        assert num.shape == (0,)
+        assert denom.shape == (0,)
+        np.testing.assert_allclose(obs_norm, 1.0 + 2.0 + 18.0)
+
+        # Non-empty models, zero observations
+        m_zero_cols = np.empty((4, 0), dtype=np.float64)
+        empty = np.empty(0, dtype=np.float64)
+        num0, denom0, obs_norm0 = array_ops.calc_linear_stats(m_zero_cols, empty, empty)
+        np.testing.assert_array_equal(num0, np.zeros(4))
+        np.testing.assert_array_equal(denom0, np.zeros(4))
+        assert obs_norm0 == 0.0
+
+        models = np.ones((2, 3), dtype=np.float64)
+        with pytest.raises(ValueError, match="wrong number of dimensions|must be 1D"):
+            array_ops.calc_linear_stats(models, np.ones((3, 1)), inv_sig)
+        with pytest.raises(ValueError, match="Dimension mismatch"):
+            array_ops.calc_linear_stats(models, np.ones(2), inv_sig)
+        with pytest.raises(ValueError, match="Dimension mismatch"):
+            array_ops.calc_linear_stats(models, obs, np.ones(4))
