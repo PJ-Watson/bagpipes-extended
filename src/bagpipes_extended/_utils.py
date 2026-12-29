@@ -1,5 +1,5 @@
 """
-A subpackage for spatially-resolved SED fitting.
+Internal shared constants and helpers for ``bagpipes_extended``.
 """
 
 import multiprocessing
@@ -15,8 +15,19 @@ _SFH_DERIVED_VARS = (
     "tquench",
     "mass_weighted_zmet",
 )
+_EXTRA_SFH_DERIVED_VARS = (
+    "sfr10",
+    "sfr100",
+    "tform10",
+    "tform50",
+    "tform90",
+)
+_ALL_SFH_DERIVED_VARS = _SFH_DERIVED_VARS + _EXTRA_SFH_DERIVED_VARS
 _SFH_DERIVED_SET = set(_SFH_DERIVED_VARS)
+_ALL_SFH_DERIVED_SET = set(_ALL_SFH_DERIVED_VARS)
 _DERIVED_VAR_TO_IDX = {name: i for i, name in enumerate(_SFH_DERIVED_VARS)}
+_MASS_LOG_SCALED_VARS = frozenset({"stellar_mass", "formed_mass"})
+_FLUX_LINEAR_SCALED_VARS = frozenset({"sfr", "sfr10", "sfr100"})
 
 _VALID_PHOT_UNITS = ("ergscma", "mujy")
 

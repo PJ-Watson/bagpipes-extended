@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from bagpipes_extended.sed.atlas_fitter import (
+from bagpipes_extended.atlas.fitter import (
     AtlasFitter,
     _AtlasConfig,
     fit_object,
@@ -21,7 +21,7 @@ from bagpipes_extended.sed.atlas_fitter import (
 
 class TestAtlasFitterSuite:
     """
-    Tests for `bagpipes_extended.sed.atlas_fitter.AtlasFitter`.
+    Tests for `bagpipes_extended.atlas.fitter.AtlasFitter`.
 
     Checks instantiation, configurations, and core logic of AtlasFitter.
     """
@@ -265,7 +265,7 @@ class TestFunctionalFitHelpers:
 
     @patch("bagpipes.galaxy")
     @patch("h5py.File")
-    @patch("bagpipes_extended.sed.atlas_fitter.fit_single")
+    @patch("bagpipes_extended.atlas.fitter.fit_single")
     @patch("bagpipes.fitting.posterior")
     def test_fit_object_saves_new_h5_and_returns_row(
         self,
@@ -334,8 +334,8 @@ class TestFunctionalFitHelpers:
         assert row["log_evidence"] == 12.5
         assert row["redshift_50"] == 1.2  # Median calculation check
 
-    @patch("bagpipes_extended.sed.atlas_fitter.shared_memory.SharedMemory")
-    @patch("bagpipes_extended.sed.atlas_fitter.np.ndarray")
+    @patch("bagpipes_extended.atlas.fitter.shared_memory.SharedMemory")
+    @patch("bagpipes_extended.atlas.fitter.np.ndarray")
     def test_init_worker(
         self, mock_ndarray: MagicMock, mock_shared_memory: MagicMock
     ) -> None:
@@ -448,7 +448,7 @@ class TestUnitsScalingAndDtypeFixes:
         ``_model_kwargs`` is ``"ergscma"`` and that passing an unsupported
         unit string raises a ``ValueError``.
         """
-        from bagpipes_extended.sed.atlas_generator import AtlasGenerator
+        from bagpipes_extended.atlas.generator import AtlasGenerator
 
         fit_instructions = {
             "redshift": 0.5,
@@ -472,7 +472,7 @@ class TestUnitsScalingAndDtypeFixes:
         ``"ergscma"`` in `_load_fast_phot_galaxy`, and verifies that
         unsupported input or output unit strings raise ``ValueError``.
         """
-        from bagpipes_extended.sed.atlas_fitter import _load_fast_phot_galaxy
+        from bagpipes_extended.atlas.fitter import _load_fast_phot_galaxy
 
         eff_wavs = np.array([10000.0, 20000.0], dtype=float)
         conv = (1e-29 * 2.9979e18) / (eff_wavs**2)
@@ -523,7 +523,7 @@ class TestUnitsScalingAndDtypeFixes:
         tmp_path : pathlib.Path
             The built-in pytest temporary directory fixture path.
         """
-        from bagpipes_extended.sed.atlas_fitter import _load_fast_phot_galaxy
+        from bagpipes_extended.atlas.fitter import _load_fast_phot_galaxy
 
         fit_instructions = {"redshift": 0.5, "continuity": {"massformed": (8.0, 12.0)}}
         eff_wavs = np.array([10000.0, 20000.0, 30000.0], dtype=float)
@@ -627,7 +627,7 @@ class TestUnitsScalingAndDtypeFixes:
         """
         import warnings
 
-        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+        from bagpipes_extended.atlas.fitter import _FastPhotGalaxy
 
         # Model 0 yields negative numerator (scaling=0), model 1 yields positive scaling
         atlas = np.array([[0.0, 10.0], [10.0, 0.0]], dtype=np.float64)
@@ -693,7 +693,7 @@ class TestUnitsScalingAndDtypeFixes:
         tmp_path : pathlib.Path
             The built-in pytest temporary directory fixture path.
         """
-        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+        from bagpipes_extended.atlas.fitter import _FastPhotGalaxy
 
         fit_instructions = {"redshift": 0.5, "continuity": {"massformed": (8.0, 12.0)}}
         rng = np.random.default_rng(seed=99)
@@ -769,7 +769,7 @@ class TestEvidenceMassBoundsAndFactoring:
         integration over unscaled models, including the
         ``physical_fraction`` prior-volume correction.
         """
-        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+        from bagpipes_extended.atlas.fitter import _FastPhotGalaxy
 
         rng = np.random.default_rng(seed=17)
         atlas = rng.uniform(1.0, 3.0, size=(200, 4)).astype(np.float64)
@@ -835,7 +835,7 @@ class TestEvidenceMassBoundsAndFactoring:
         exact boundary penalty, and that a Gaussian ``massformed`` prior
         shifts the posterior toward its mean.
         """
-        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+        from bagpipes_extended.atlas.fitter import _FastPhotGalaxy
 
         # Reference mass = 9.0, prior = (8.5, 9.5); unconstrained scaling = 100 (+2 dex)
         atlas = np.array([[1.0, 1.0, 1.0]], dtype=np.float64)
@@ -937,7 +937,7 @@ class TestEvidenceMassBoundsAndFactoring:
         tmp_path : pathlib.Path
             The built-in pytest temporary directory fixture path.
         """
-        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+        from bagpipes_extended.atlas.fitter import _FastPhotGalaxy
 
         # Fixed massformed
         fixed_fi = {
@@ -1058,16 +1058,14 @@ class TestEvidenceMassBoundsAndFactoring:
         """
         import h5py
 
-        from bagpipes_extended.sed.atlas_generator import AtlasGenerator
+        from bagpipes_extended.atlas.generator import AtlasGenerator
 
         fi_single = {
             "redshift": 0.5,
             "exponential": {"massformed": (8.0, 12.0), "age": (0.1, 2.0)},
         }
         with (
-            patch(
-                "bagpipes_extended.sed.atlas_generator.BagpipesSpecGenerator"
-            ) as mock_sg,
+            patch("bagpipes_extended.atlas.generator.BagpipesSpecGenerator") as mock_sg,
             AtlasGenerator(fi_single, filt_list=["f1", "f2"]) as gen,
         ):
             mock_sg.return_value.sample_phot.side_effect = [
@@ -1251,7 +1249,7 @@ class TestAtlasFitterEdgeCases:
         """
         from astropy.table import Table
 
-        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+        from bagpipes_extended._utils import _SFH_DERIVED_VARS
 
         filt_list = self._write_tophat_filters(tmp_path)
         fit_instructions = {
@@ -1327,8 +1325,8 @@ class TestAtlasFitterEdgeCases:
         """
         from astropy.table import Table
 
-        from bagpipes_extended.sed import _SFH_DERIVED_VARS
-        from bagpipes_extended.sed import atlas_fitter as af_mod
+        from bagpipes_extended._utils import _SFH_DERIVED_VARS
+        from bagpipes_extended.atlas import fitter as af_mod
 
         filt_list = self._write_tophat_filters(tmp_path)
         fit_instructions = {
@@ -1426,7 +1424,7 @@ class TestAtlasFitterEdgeCases:
         """
         import h5py
 
-        from bagpipes_extended.sed import atlas_fitter as af_mod
+        from bagpipes_extended.atlas import fitter as af_mod
 
         monkeypatch.setattr(af_mod, "worker_spec_gen", None)
 
@@ -1445,11 +1443,9 @@ class TestAtlasFitterEdgeCases:
         )
         with (
             patch("bagpipes.galaxy"),
+            patch("bagpipes_extended.atlas.fitter.BagpipesSpecGenerator") as mock_sg,
             patch(
-                "bagpipes_extended.sed.atlas_fitter.BagpipesSpecGenerator"
-            ) as mock_sg,
-            patch(
-                "bagpipes_extended.sed.atlas_fitter._compute_posterior_derived",
+                "bagpipes_extended.atlas.fitter._compute_posterior_derived",
                 return_value={"redshift": np.array([1.0, 1.2, 1.4])},
             ),
         ):
@@ -1499,10 +1495,8 @@ class TestAtlasFitterEdgeCases:
         monkeypatch.setattr(af_mod, "worker_spec_gen", None)
 
         with (
-            patch(
-                "bagpipes_extended.sed.atlas_fitter.BagpipesSpecGenerator"
-            ) as mock_sg,
-            patch("bagpipes_extended.sed.atlas_fitter.fit_object") as mock_fit_obj,
+            patch("bagpipes_extended.atlas.fitter.BagpipesSpecGenerator") as mock_sg,
+            patch("bagpipes_extended.atlas.fitter.fit_object") as mock_fit_obj,
         ):
             sentinel_gen = MagicMock()
             mock_sg.return_value = sentinel_gen
@@ -1526,10 +1520,8 @@ class TestAtlasFitterEdgeCases:
         monkeypatch.setattr(af_mod, "worker_spec_gen", None)
 
         with (
-            patch(
-                "bagpipes_extended.sed.atlas_fitter.BagpipesSpecGenerator"
-            ) as mock_sg,
-            patch("bagpipes_extended.sed.atlas_fitter.fit_object") as mock_fit_obj,
+            patch("bagpipes_extended.atlas.fitter.BagpipesSpecGenerator") as mock_sg,
+            patch("bagpipes_extended.atlas.fitter.fit_object") as mock_fit_obj,
         ):
             af_mod._fit_object_task(("c", ["f2"], 1.2, (1,)))
             mock_sg.assert_not_called()
@@ -1613,7 +1605,7 @@ class TestFilterListValidation:
         derived_dict : dict of {str: ndarray of float64}
             Derived SFH quantity dictionary.
         """
-        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+        from bagpipes_extended._utils import _SFH_DERIVED_VARS
 
         model_atlas = np.array(
             [
@@ -1908,8 +1900,8 @@ class TestFilterListValidation:
         import h5py
         from astropy.table import Table
 
-        from bagpipes_extended.sed import atlas_fitter as af_mod
-        from bagpipes_extended.sed.atlas_fitter import (
+        from bagpipes_extended.atlas import fitter as af_mod
+        from bagpipes_extended.atlas.fitter import (
             _derive_object_seed,
             _FastPhotGalaxy,
         )
@@ -2004,7 +1996,7 @@ class TestFilterListValidation:
             for full_cat in (False, True):
                 run_name = f"vary_{'full' if full_cat else 'fast'}"
                 with patch(
-                    "bagpipes_extended.sed.atlas_fitter._normalise_filt_path",
+                    "bagpipes_extended.atlas.fitter._normalise_filt_path",
                     wraps=af_mod._normalise_filt_path,
                 ) as mock_norm:
                     fitter.fit_catalogue(
@@ -2058,8 +2050,8 @@ class TestFilterListValidation:
         monkeypatch : pytest.MonkeyPatch
             Pytest fixture used to isolate module-level worker globals.
         """
-        from bagpipes_extended.sed import atlas_fitter as af_mod
-        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+        from bagpipes_extended.atlas import fitter as af_mod
+        from bagpipes_extended.atlas.fitter import _FastPhotGalaxy
 
         atlas = np.array([[1.0, 2.0, 3.0], [2.0, 1.0, 0.5]], dtype=np.float64)
         param_samples = np.array([[0.5, 1.5]], dtype=np.float64)
@@ -2117,7 +2109,7 @@ class TestFilterListValidation:
         monkeypatch.setattr(af_mod, "_worker_cfg", base_cfg)
         monkeypatch.setattr(af_mod, "worker_spec_gen", MagicMock())
 
-        with patch("bagpipes_extended.sed.atlas_fitter.fit_object") as mock_fit_obj:
+        with patch("bagpipes_extended.atlas.fitter.fit_object") as mock_fit_obj:
             af_mod._fit_object_task(("id4", None, 1.0, (2, 0)))
             assert mock_fit_obj.call_args.kwargs["band_indices"] == (2, 0)
 
@@ -2155,8 +2147,8 @@ class TestParityAndInspection:
         """
         from astropy.table import Table
 
-        from bagpipes_extended.sed import _DERIVED_VAR_TO_IDX, _SFH_DERIVED_VARS
-        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+        from bagpipes_extended._utils import _DERIVED_VAR_TO_IDX, _SFH_DERIVED_VARS
+        from bagpipes_extended.atlas.fitter import _FastPhotGalaxy
 
         assert "mass_weighted_zmet" in _SFH_DERIVED_VARS
         assert len(_SFH_DERIVED_VARS) == 9
@@ -2246,7 +2238,7 @@ class TestParityAndInspection:
         """
         from astropy.table import Table
 
-        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+        from bagpipes_extended._utils import _SFH_DERIVED_VARS
 
         filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
         fi = {
@@ -2293,7 +2285,7 @@ class TestParityAndInspection:
         import h5py
         from astropy.table import Table
 
-        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+        from bagpipes_extended._utils import _SFH_DERIVED_VARS
 
         filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
         fi = {
@@ -2410,8 +2402,8 @@ class TestParityAndInspection:
         """
         import h5py
 
-        from bagpipes_extended.sed import _SFH_DERIVED_VARS
-        from bagpipes_extended.sed.atlas_fitter import inspect_atlas
+        from bagpipes_extended._utils import _SFH_DERIVED_VARS
+        from bagpipes_extended.atlas.fitter import inspect_atlas
 
         filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
         fi_factored = {
@@ -2537,7 +2529,7 @@ class TestMakePlotsAndAnalysisHooks:
         """
         from bagpipes import filters
 
-        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+        from bagpipes_extended._utils import _SFH_DERIVED_VARS
 
         filt_list = TestFilterListValidation._write_three_tophat_filters(tmp_path)
         fi = {
@@ -2772,7 +2764,7 @@ class TestMakePlotsAndAnalysisHooks:
         monkeypatch : pytest.MonkeyPatch
             Pytest fixture used to isolate module-level worker globals.
         """
-        from bagpipes_extended.sed import atlas_fitter as af_mod
+        from bagpipes_extended.atlas import fitter as af_mod
 
         for has_calib in (False, True):
             mock_fit = MagicMock()
@@ -2780,7 +2772,7 @@ class TestMakePlotsAndAnalysisHooks:
                 {"calib": {"type": "polynomial_bayesian"}} if has_calib else {}
             )
             with patch(
-                "bagpipes_extended.sed.atlas_fitter.bagpipes.fit",
+                "bagpipes_extended.atlas.fitter.bagpipes.fit",
                 return_value=mock_fit,
             ):
                 af_mod._run_post_fit_hooks(
@@ -2841,7 +2833,7 @@ class TestMakePlotsAndAnalysisHooks:
         monkeypatch.setattr(af_mod, "_worker_cfg", worker_cfg)
         monkeypatch.setattr(af_mod, "worker_spec_gen", MagicMock())
 
-        with patch("bagpipes_extended.sed.atlas_fitter.fit_object") as mock_fit_obj:
+        with patch("bagpipes_extended.atlas.fitter.fit_object") as mock_fit_obj:
             af_mod._fit_object_task(("w1", None, 1.0, None))
             assert mock_fit_obj.call_args.kwargs["make_plots"] is True
             assert mock_fit_obj.call_args.kwargs["analysis_function"] is sentinel_cb
@@ -2935,8 +2927,8 @@ class TestEmissionLineFitting:
         """
         import h5py
 
-        from bagpipes_extended.sed import _SFH_DERIVED_VARS
-        from bagpipes_extended.sed.atlas_fitter import inspect_atlas
+        from bagpipes_extended._utils import _SFH_DERIVED_VARS
+        from bagpipes_extended.atlas.fitter import inspect_atlas
 
         filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
         fi = {
@@ -3039,7 +3031,7 @@ class TestEmissionLineFitting:
         ``scale_models=False`` and ``scale_models=True`` (including
         ``float32`` atlases and blended line doublets).
         """
-        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+        from bagpipes_extended.atlas.fitter import _FastPhotGalaxy
 
         phot_atlas = np.array(
             [[1.0e-18, 2.0e-18], [1.5e-18, 1.0e-18], [0.8e-18, 1.8e-18]],
@@ -3209,7 +3201,7 @@ class TestEmissionLineFitting:
         import h5py
         from astropy.table import Table
 
-        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+        from bagpipes_extended._utils import _SFH_DERIVED_VARS
 
         filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
         fi = {
@@ -3345,7 +3337,7 @@ class TestEmissionLineFitting:
         tmp_path : pathlib.Path
             The built-in pytest temporary directory fixture path.
         """
-        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+        from bagpipes_extended._utils import _SFH_DERIVED_VARS
 
         filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
         fi = {
@@ -3408,3 +3400,203 @@ class TestEmissionLineFitting:
                     ),
                     phot_units="ergscma",
                 )
+
+
+class TestAtlasFitterExtraDerived:
+    """
+    Verify opt-in ``extra_derived`` auto-detection, scaling, and fallback.
+    """
+
+    @staticmethod
+    def _write_derived_atlas(
+        path: Path,
+        fi: dict,
+        filt_list: list[str],
+        derived_vars: tuple[str, ...],
+        massformed_ref: float = 9.0,
+    ) -> None:
+        import h5py
+
+        for fl_path, wav_lo, wav_hi in zip(
+            filt_list, (4000.0, 6000.0), (5000.0, 7000.0)
+        ):
+            p = Path(fl_path)
+            if not p.exists():
+                np.savetxt(
+                    p,
+                    np.column_stack(
+                        [
+                            [wav_lo - 10.0, wav_lo, wav_hi, wav_hi + 10.0],
+                            [0.0, 1.0, 1.0, 0.0],
+                        ]
+                    ),
+                )
+
+        n = 4
+        phot = np.column_stack(
+            [np.linspace(1e-18, 4e-18, n), np.linspace(2e-18, 8e-18, n)]
+        )
+        ages = np.linspace(0.2, 0.8, n)
+        with h5py.File(path, "w") as h5f:
+            h5f.attrs["fit_instructions"] = str(fi)
+            h5f.attrs["model_kwargs"] = str(
+                {"filt_list": filt_list, "phot_units": "ergscma"}
+            )
+            h5f.attrs["n_generated"] = n
+            h5f.attrs["n_physical"] = n
+            h5f.attrs["physical_fraction"] = 1.0
+            h5f.attrs["massformed_factored"] = True
+            h5f.attrs["massformed_ref"] = massformed_ref
+            h5f.attrs["massformed_param"] = "exponential:massformed"
+            h5f.create_dataset("exponential:age", data=ages)
+            h5f.create_dataset("model_atlas", data=phot)
+            dgrp = h5f.create_group("derived")
+            for idx, var in enumerate(derived_vars):
+                dgrp.create_dataset(var, data=np.full(n, float(idx + 1)))
+
+    def test_extra_derived_auto_detect_scaling_and_disable(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify linear scaling of ``sfr10``/``sfr100`` and invariance of ``tform*``.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            Built-in pytest temporary directory fixture.
+        """
+        from bagpipes_extended._utils import (
+            _ALL_SFH_DERIVED_VARS,
+            _EXTRA_SFH_DERIVED_VARS,
+            _SFH_DERIVED_VARS,
+        )
+        from bagpipes_extended.atlas.fitter import _FastPhotGalaxy, inspect_atlas
+
+        fi = {
+            "redshift": 0.5,
+            "exponential": {
+                "massformed": (8.0, 11.0),
+                "age": (0.1, 1.0),
+                "tau": 0.4,
+                "metallicity": 0.5,
+            },
+        }
+        filt_list = [str(tmp_path / "f1.txt"), str(tmp_path / "f2.txt")]
+        atlas_path = tmp_path / "atlas_14.h5"
+        self._write_derived_atlas(atlas_path, fi, filt_list, _ALL_SFH_DERIVED_VARS)
+
+        info = inspect_atlas(atlas_path)
+        assert info["has_derived"] is True
+        assert info["has_extra_derived"] is True
+
+        # Observed fluxes are 10x model fluxes -> linear scale factor ~10
+        obs_phot = np.array([[1e-17, 1e-19], [2e-17, 2e-19]], dtype=np.float64)
+        with AtlasFitter(
+            fi, atlas_path, tmp_path / "out_auto", seed=5, overwrite=True
+        ) as fitter:
+            assert fitter.derived_vars == _ALL_SFH_DERIVED_VARS
+            gal = _FastPhotGalaxy(
+                "g1",
+                np.column_stack([np.array([5000.0, 7000.0]), obs_phot]),
+                "ergscma",
+            )
+            res, d_samp = fit_single(
+                gal,
+                atlas_cfg=fitter._atlas_cfg,
+                n_posterior=10,
+                rng_seed=5,
+                model_atlas=fitter.shared_model_atlas,
+                param_samples=fitter.shared_param_samples,
+                derived_atlas=fitter.shared_derived_atlas,
+                return_derived=True,
+            )
+            assert set(_ALL_SFH_DERIVED_VARS).issubset(d_samp.keys())
+            s_factor = 10.0 ** (res["samples2d"][:, 1] - 9.0)
+            for name in ("sfr", "sfr10", "sfr100"):
+                base_val = float(_ALL_SFH_DERIVED_VARS.index(name) + 1)
+                np.testing.assert_allclose(d_samp[name], base_val * s_factor, rtol=1e-6)
+            for name in ("tform10", "tform50", "tform90"):
+                base_val = float(_ALL_SFH_DERIVED_VARS.index(name) + 1)
+                np.testing.assert_allclose(d_samp[name], base_val, rtol=1e-12)
+
+            fitter.fit_catalogue(
+                IDs=["g1"],
+                load_data=lambda _: obs_phot,
+                cat_filt_list=filt_list,
+                run="auto14",
+                n_posterior=10,
+                phot_units="ergscma",
+            )
+            for v in _EXTRA_SFH_DERIVED_VARS:
+                assert f"{v}_50" in fitter.cat.columns
+
+        # extra_derived=False keeps only the 9 standard vars
+        with AtlasFitter(
+            fi,
+            atlas_path,
+            tmp_path / "out_std",
+            seed=5,
+            overwrite=True,
+            extra_derived=False,
+        ) as fitter_std:
+            assert fitter_std.derived_vars == _SFH_DERIVED_VARS
+            fitter_std.fit_catalogue(
+                IDs=["g1"],
+                load_data=lambda _: obs_phot,
+                cat_filt_list=filt_list,
+                run="std9",
+                n_posterior=10,
+                phot_units="ergscma",
+            )
+            for v in _EXTRA_SFH_DERIVED_VARS:
+                assert f"{v}_50" not in fitter_std.cat.columns
+
+    def test_extra_derived_true_fallback_on_9_var_atlas(self, tmp_path: Path) -> None:
+        """
+        Verify ``extra_derived=True`` falls back cleanly on a 9-var atlas.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            Built-in pytest temporary directory fixture.
+        """
+        from bagpipes_extended._utils import _EXTRA_SFH_DERIVED_VARS, _SFH_DERIVED_VARS
+        from bagpipes_extended.atlas.fitter import inspect_atlas
+
+        fi = {
+            "redshift": 0.5,
+            "exponential": {
+                "massformed": (8.0, 11.0),
+                "age": (0.1, 1.0),
+                "tau": 0.4,
+                "metallicity": 0.5,
+            },
+        }
+        filt_list = [str(tmp_path / "f1.txt"), str(tmp_path / "f2.txt")]
+        atlas_path = tmp_path / "atlas_9.h5"
+        self._write_derived_atlas(atlas_path, fi, filt_list, _SFH_DERIVED_VARS)
+
+        info = inspect_atlas(atlas_path)
+        assert info["has_derived"] is True
+        assert info["has_extra_derived"] is False
+
+        obs_phot = np.array([[1e-18, 1e-19], [2e-18, 2e-19]], dtype=np.float64)
+        with AtlasFitter(
+            fi,
+            atlas_path,
+            tmp_path / "out_fallback",
+            seed=9,
+            overwrite=True,
+            extra_derived=True,
+        ) as fitter:
+            fitter.fit_catalogue(
+                IDs=["g1"],
+                load_data=lambda _: obs_phot,
+                cat_filt_list=filt_list,
+                run="fb14",
+                n_posterior=8,
+                phot_units="ergscma",
+            )
+            for v in _EXTRA_SFH_DERIVED_VARS:
+                assert f"{v}_50" in fitter.cat.columns
+                assert np.isfinite(fitter.cat[f"{v}_50"][0])

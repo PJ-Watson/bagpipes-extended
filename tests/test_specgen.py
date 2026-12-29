@@ -1,5 +1,5 @@
 """
-Unit tests for `bagpipes_extended.sed.specgen`.
+Unit tests for `bagpipes_extended.specgen`.
 """
 
 import warnings
@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from bagpipes import config
 
-from bagpipes_extended.sed.specgen import (
+from bagpipes_extended.specgen import (
     BagpipesSpecGenerator,
     ExtendedModelGalaxy,
     _get_veldisp_kernel,
@@ -692,8 +692,8 @@ def test_galaxies_lazy_derived_quantities_and_invalidation() -> None:
     """
     Verify extra SFH derived quantities work lazily and clear on update.
 
-    Confirms that importing `bagpipes_extended.sed.galaxies` registers
-    ``sfr10``, ``sfr100``, ``tform10``, ``tform50``, and ``tform90`` in
+    Confirms that calling `bagpipes_extended.sfh.register_derived_quantities`
+    registers ``sfr10``, ``sfr100``, ``tform10``, ``tform50``, and ``tform90`` in
     `bagpipes.models.star_formation_history.derived_quantities`, that
     they can be accessed before any original attribute, and that
     `ExtendedSFH.update` clears cached values so subsequent accesses
@@ -701,8 +701,10 @@ def test_galaxies_lazy_derived_quantities_and_invalidation() -> None:
     """
     from bagpipes.models import star_formation_history as BagpipesSFH
 
-    import bagpipes_extended.sed.galaxies  # noqa: F401
-    from bagpipes_extended.sed.specgen import ExtendedSFH
+    from bagpipes_extended.sfh import register_derived_quantities
+    from bagpipes_extended.specgen import ExtendedSFH
+
+    register_derived_quantities()
 
     extra_vars = ("sfr10", "sfr100", "tform10", "tform50", "tform90")
     for var in extra_vars:

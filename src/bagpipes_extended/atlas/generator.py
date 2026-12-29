@@ -24,32 +24,47 @@ from bagpipes.fitting.prior import prior
 from numpy.typing import ArrayLike, DTypeLike
 from tqdm import tqdm
 
-from bagpipes_extended.sed import (
+from bagpipes_extended._utils import (
+    _ALL_SFH_DERIVED_VARS,
+    _EXTRA_SFH_DERIVED_VARS,
     _SFH_DERIVED_VARS,
     _VALID_PHOT_UNITS,
     _get_smm_context,
     _process_fit_instructions,
 )
-from bagpipes_extended.sed.specgen import BagpipesSpecGenerator, _resolve_line_indices
+from bagpipes_extended.sfh import register_contvz, register_derived_quantities
+from bagpipes_extended.specgen import BagpipesSpecGenerator, _resolve_line_indices
 
 __all__ = ["AtlasGenerator"]
 
+_EXTRA_SFH_DERIVED_SET = frozenset(_EXTRA_SFH_DERIVED_VARS)
+_derived_vars: tuple[str, ...] = _SFH_DERIVED_VARS
 
-def _extract_sfh_derived(sfh, out_row: np.ndarray) -> None:
+
+def _extract_sfh_derived(
+    sfh,
+    out_row: np.ndarray,
+    derived_vars: Sequence[str] = _SFH_DERIVED_VARS,
+) -> None:
     """
-    Populate `out_row` with SFH derived quantities (NaN if unphysical).
+    Populate ``out_row`` with SFH derived quantities (NaN if unphysical).
 
     Parameters
     ----------
+    sfh : `ExtendedSFH`
+        Evaluated star formation history instance.
     out_row : ndarray
-        The row in the shared memory array to be populated with the derived
+        The row in the output array to be populated with the derived
         quantities.
+    derived_vars : sequence of str, optional
+        Ordered names of SFH derived attributes to extract. By default
+        the 9 standard `bagpipes` quantities.
     """
     if sfh.unphysical:
         out_row[:] = np.nan
         return
 
-    for j, var in enumerate(_SFH_DERIVED_VARS):
+    for j, var in enumerate(derived_vars):
         out_row[j] = getattr(sfh, var)
 
 
@@ -128,6 +143,7 @@ def init_worker(
     shared_line_atlas_name: str | None = None,
     shared_line_atlas_shape: tuple[int, ...] | None = None,
     line_indices: np.ndarray | None = None,
+    derived_vars: Sequence[str] = _SFH_DERIVED_VARS,
 ):
     """
     Initialise global objects within an isolated worker process.
@@ -135,7 +151,7 @@ def init_worker(
     This function attaches the running process to existing system shared
     memory blocks and creates local instances of the
     `~bagpipes.fitting.prior` and
-    `~bagpipes_extended.sed.specgen.BagpipesSpecGenerator` objects.
+    `~bagpipes_extended.specgen.BagpipesSpecGenerator` objects.
 
     Parameters
     ----------
@@ -153,7 +169,7 @@ def init_worker(
         constraints and priors on the parameters.
     model_kwargs : dict
         Any additional keyword arguments to pass to
-        `~bagpipes_extended.sed.specgen.ExtendedModelGalaxy`.
+        `~bagpipes_extended.specgen.ExtendedModelGalaxy`.
     prior_args : tuple
         Arguments required to initialise `~bagpipes.fitting.prior`.
     shared_derived_atlas_name : str | None, optional
@@ -177,6 +193,10 @@ def init_worker(
     line_indices : ndarray of intp | None, optional
         Indices into `bagpipes.config.line_names` corresponding to columns
         of ``shared_line_atlas``.
+    derived_vars : sequence of str, optional
+        Ordered names of SFH derived quantities to store in
+        ``shared_derived_atlas``. By default the 9 standard `bagpipes`
+        quantities.
     """
 
     global _threadpool_limiter
@@ -237,6 +257,13 @@ def init_worker(
         shared_line_atlas = None
         _line_indices = None
 
+    global _derived_vars
+    _derived_vars = tuple(derived_vars)
+    if "contvz" in fit_instructions:
+        register_contvz()
+    if any(var in _EXTRA_SFH_DERIVED_SET for var in _derived_vars):
+        register_derived_quantities()
+
     global spec_generator
     spec_generator = BagpipesSpecGenerator(
         fit_instructions=fit_instructions, **model_kwargs
@@ -259,7 +286,7 @@ def worker_process_batch(bounds: tuple[int, int]) -> int:
 
     Transforms the unit cube-sampled parameters to physical parameters,
     and updates the process instance of
-    `~bagpipes_extended.sed.specgen.BagpipesSpecGenerator`. The output
+    `~bagpipes_extended.specgen.BagpipesSpecGenerator`. The output
     values are placed directly into the shared model atlas.
 
     Parameters
@@ -294,7 +321,9 @@ def worker_process_batch(bounds: tuple[int, int]) -> int:
 
         if shared_derived_atlas is not None:
             _extract_sfh_derived(
-                spec_generator.model_gal.sfh, shared_derived_atlas[idx]
+                spec_generator.model_gal.sfh,
+                shared_derived_atlas[idx],
+                derived_vars=_derived_vars,
             )
         if shared_line_atlas is not None:
             _extract_line_fluxes(
@@ -349,6 +378,11 @@ class AtlasGenerator:
         `bagpipes.config.line_names`) whose integrated fluxes are stored in
         ``line_atlas``. Requires ``"nebular"`` in ``fit_instructions``.
         By default ``None``.
+    extra_derived : bool, optional
+        If ``True``, register and store the extended SFH derived quantities
+        (``sfr10``, ``sfr100``, ``tform10``, ``tform50``, ``tform90``) in
+        addition to the 9 standard `bagpipes` quantities. By default
+        ``False``.
 
     Attributes
     ----------
@@ -376,8 +410,12 @@ class AtlasGenerator:
         A 2D array, containing for each of the N samples the expected
         photometry for each of the filters in ``filt_list``.
     derived_atlas : ArrayLike | None
-        Optional 2D array of shape ``(N, len(_SFH_DERIVED_VARS))``
-        populated when ``gen_samples(..., store_derived=True)`` is called.
+        Optional 2D array of shape ``(N, len(derived_vars))`` populated
+        when ``gen_samples(..., store_derived=True)`` is called.
+    derived_vars : tuple of str
+        Ordered names of SFH derived quantities stored in
+        ``derived_atlas`` (9 standard quantities by default, or 14 when
+        ``extra_derived=True``).
     line_atlas : ArrayLike | None
         Optional 2D array of shape ``(N, len(line_list))`` holding
         integrated emission-line fluxes in erg/s/cm^2 when ``line_list``
@@ -405,6 +443,7 @@ class AtlasGenerator:
         phot_units: str = "ergscma",
         index_list: str | None = None,
         line_list: Sequence[str] | None = None,
+        extra_derived: bool = False,
     ):
         if phot_units not in _VALID_PHOT_UNITS:
             raise ValueError(
@@ -421,6 +460,14 @@ class AtlasGenerator:
 
         self.fit_instructions = deepcopy(fit_instructions)
         self.model_components = deepcopy(fit_instructions)
+        self.extra_derived = bool(extra_derived)
+        self.derived_vars: tuple[str, ...] = (
+            _ALL_SFH_DERIVED_VARS if self.extra_derived else _SFH_DERIVED_VARS
+        )
+        if "contvz" in self.fit_instructions:
+            register_contvz()
+        if self.extra_derived:
+            register_derived_quantities()
 
         if line_list is not None:
             if isinstance(line_list, (str, bytes)):
@@ -593,6 +640,7 @@ class AtlasGenerator:
                 line_name,
                 line_shape,
                 self._line_indices,
+                self.derived_vars,
             ),
         )
 
@@ -734,7 +782,7 @@ class AtlasGenerator:
             If the amount of memory requested exceeds the current amount
             available.
         """
-        n_derived = len(_SFH_DERIVED_VARS) if store_derived else 0
+        n_derived = len(self.derived_vars) if store_derived else 0
         n_lines = len(self.line_list) if self.line_list is not None else 0
         self._check_memory(n_samples, n_output, n_derived, n_lines)
 
@@ -792,7 +840,7 @@ class AtlasGenerator:
         Load the fit instructions and populate the class attributes.
 
         Delegates parsing to
-        `bagpipes_extended.sed._process_fit_instructions`.
+        `bagpipes_extended._utils._process_fit_instructions`.
         """
         (
             self.params,
@@ -833,9 +881,9 @@ class AtlasGenerator:
             or ``"sobol"`` provide lower-discrepancy coverage than
             pseudorandom sampling. Default is ``"random"``.
         store_derived : bool, optional
-            If ``True``, compute and retain the 9 standard SFH derived
-            quantities for every model in ``self.derived_atlas``. Default
-            is ``True``.
+            If ``True``, compute and retain the SFH derived quantities
+            listed in ``self.derived_vars`` for every model in
+            ``self.derived_atlas``. Default is ``True``.
 
         Notes
         -----
@@ -882,7 +930,7 @@ class AtlasGenerator:
 
         # Path for single-core runs (no Pool or SharedMemoryManager)
         if self.n_proc == 1:
-            n_derived = len(_SFH_DERIVED_VARS) if store_derived else 0
+            n_derived = len(self.derived_vars) if store_derived else 0
             n_lines = len(self.line_list) if self.line_list is not None else 0
             self._check_memory(n_samples, n_output, n_derived, n_lines)
 
@@ -919,7 +967,9 @@ class AtlasGenerator:
                         )
                         if self.derived_atlas is not None:
                             _extract_sfh_derived(
-                                local_spec_gen.model_gal.sfh, self.derived_atlas[idx]
+                                local_spec_gen.model_gal.sfh,
+                                self.derived_atlas[idx],
+                                derived_vars=self.derived_vars,
                             )
                         if self.line_atlas is not None:
                             _extract_line_fluxes(
@@ -1028,7 +1078,7 @@ class AtlasGenerator:
 
             if self.derived_atlas is not None:
                 derived_grp = file.create_group("derived")
-                for j, var in enumerate(_SFH_DERIVED_VARS):
+                for j, var in enumerate(self.derived_vars):
                     derived_grp.create_dataset(
                         var, data=self.derived_atlas[valid_idx, j]
                     )

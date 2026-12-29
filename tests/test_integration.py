@@ -11,9 +11,9 @@ import numpy as np
 import pytest
 from astropy.table import Table
 
-from bagpipes_extended.sed import _SFH_DERIVED_VARS
-from bagpipes_extended.sed.atlas_fitter import AtlasFitter
-from bagpipes_extended.sed.atlas_generator import AtlasGenerator
+from bagpipes_extended._utils import _SFH_DERIVED_VARS
+from bagpipes_extended.atlas.fitter import AtlasFitter
+from bagpipes_extended.atlas.generator import AtlasGenerator
 
 # Upstream bagpipes FITS catalogues use '#ID' as the object identifier column.
 pytestmark = pytest.mark.filterwarnings(
@@ -553,3 +553,81 @@ def test_end_to_end_joint_photometry_and_emission_lines(
     post = bagpipes.fitting.posterior(gal, run="e2e_lines", n_samples=n_post)
     assert "exponential:massformed" in post.samples
     assert np.all(np.isfinite(post.samples["exponential:massformed"]))
+
+
+def test_end_to_end_extra_derived_atlas(
+    broadband_filters: list[str], tmp_path: Path
+) -> None:
+    """
+    Verify unmocked ``extra_derived=True`` end-to-end atlas generation and fitting.
+
+    Parameters
+    ----------
+    broadband_filters : list of str
+        Temporary broadband top-hat filter paths.
+    tmp_path : pathlib.Path
+        Built-in pytest temporary directory fixture.
+    """
+    from bagpipes_extended._utils import _ALL_SFH_DERIVED_VARS, _EXTRA_SFH_DERIVED_VARS
+    from bagpipes_extended.atlas import inspect_atlas
+
+    fit_instructions = {
+        "redshift": 0.5,
+        "exponential": {
+            "massformed": (8.5, 10.5),
+            "age": (0.2, 1.5),
+            "tau": 0.4,
+            "metallicity": 0.5,
+        },
+    }
+    synth = bagpipes.model_galaxy(
+        {
+            "redshift": 0.5,
+            "exponential": {
+                "massformed": 9.8,
+                "age": 0.6,
+                "tau": 0.4,
+                "metallicity": 0.5,
+            },
+        },
+        filt_list=broadband_filters,
+        phot_units="ergscma",
+    )
+    obs_phot = np.column_stack([synth.photometry, 0.05 * synth.photometry])
+    atlas_path = tmp_path / "e2e_extra_derived.h5"
+    out_path = tmp_path / "out_extra_derived"
+
+    with AtlasGenerator(
+        fit_instructions,
+        filt_list=broadband_filters,
+        phot_units="ergscma",
+        extra_derived=True,
+    ) as gen:
+        gen.gen_samples(n_samples=60, seed=31, parallel=0, store_derived=True)
+        gen.write_samples(atlas_path)
+
+    info = inspect_atlas(atlas_path)
+    assert info["has_extra_derived"] is True
+    assert set(_ALL_SFH_DERIVED_VARS) == set(info["derived_vars"])
+
+    with AtlasFitter(
+        fit_instructions,
+        atlas_path=atlas_path,
+        out_path=out_path,
+        seed=31,
+        overwrite=True,
+    ) as fitter:
+        fitter.fit_catalogue(
+            IDs=["g1"],
+            load_data=lambda _: obs_phot,
+            cat_filt_list=broadband_filters,
+            run="e2e_extra",
+            n_posterior=40,
+            parallel=0,
+            phot_units="ergscma",
+        )
+
+    cat = Table.read(out_path / "pipes" / "cats" / "e2e_extra.fits")
+    for var in _EXTRA_SFH_DERIVED_VARS:
+        assert f"{var}_50" in cat.colnames
+        assert np.isfinite(cat[f"{var}_50"][0])

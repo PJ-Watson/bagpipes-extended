@@ -37,22 +37,28 @@ from scipy.stats import expon
 from scipy.stats import t as student_t
 from tqdm import tqdm
 
-from bagpipes_extended.c_utils import calc_linear_stats, calc_scaling_and_chisq
-from bagpipes_extended.sed import (
-    _DERIVED_VAR_TO_IDX,
-    _SFH_DERIVED_SET,
+from bagpipes_extended._utils import (
+    _ALL_SFH_DERIVED_SET,
+    _ALL_SFH_DERIVED_VARS,
+    _EXTRA_SFH_DERIVED_VARS,
+    _FLUX_LINEAR_SCALED_VARS,
+    _MASS_LOG_SCALED_VARS,
     _SFH_DERIVED_VARS,
     _VALID_PHOT_UNITS,
     _get_smm_context,
     _process_fit_instructions,
 )
-from bagpipes_extended.sed.specgen import (
+from bagpipes_extended.c_utils import calc_linear_stats, calc_scaling_and_chisq
+from bagpipes_extended.sfh import register_contvz, register_derived_quantities
+from bagpipes_extended.specgen import (
     BagpipesSpecGenerator,
     ExtendedModelGalaxy,
     ExtendedSFH,
 )
 
 __all__ = ["AtlasFitter", "inspect_atlas"]
+
+_EXTRA_SFH_DERIVED_SET = frozenset(_EXTRA_SFH_DERIVED_VARS)
 
 
 def _parse_line_list_attr(raw_attr: Any) -> tuple[str, ...]:
@@ -228,8 +234,9 @@ def inspect_atlas(atlas_path: PathLike) -> dict[str, Any]:
         ``"filt_list"``, ``"params"``, ``"sampled_params"``,
         ``"massformed_factored"``, ``"massformed_ref"``,
         ``"massformed_param"``, ``"n_generated"``, ``"n_physical"``,
-        ``"physical_fraction"``, ``"z_range"``, ``"has_derived"``, and
-        ``"derived_vars"``.
+        ``"physical_fraction"``, ``"z_range"``, ``"has_derived"``,
+        ``"has_extra_derived"``, ``"derived_vars"``, ``"has_lines"``,
+        ``"line_list"``, and ``"n_lines"``.
 
     Raises
     ------
@@ -305,6 +312,7 @@ def inspect_atlas(atlas_path: PathLike) -> dict[str, Any]:
 
         derived_vars = tuple(h5f["derived"].keys()) if "derived" in h5f else ()
         has_derived = all(v in derived_vars for v in _SFH_DERIVED_VARS)
+        has_extra_derived = all(v in derived_vars for v in _EXTRA_SFH_DERIVED_VARS)
 
         if "line_atlas" in h5f and "line_list" in h5f.attrs:
             line_list: tuple[str, ...] | None = _parse_line_list_attr(
@@ -337,6 +345,7 @@ def inspect_atlas(atlas_path: PathLike) -> dict[str, Any]:
         "physical_fraction": physical_fraction,
         "z_range": z_range,
         "has_derived": has_derived,
+        "has_extra_derived": has_extra_derived,
         "derived_vars": derived_vars,
         "has_lines": has_lines,
         "line_list": line_list,
@@ -397,6 +406,9 @@ class _AtlasConfig:
     atlas_line_list : tuple of str or None
         Ordered Cloudy emission-line names stored in ``line_atlas``, or
         ``None`` when no line atlas is present.
+    derived_vars : tuple of str
+        Ordered names of SFH derived quantities stored as columns in
+        ``derived_atlas``. By default the 9 standard `bagpipes` quantities.
     """
 
     params: tuple[str, ...]
@@ -411,6 +423,7 @@ class _AtlasConfig:
     physical_fraction: float = 1.0
     atlas_phot_units: str = "ergscma"
     atlas_line_list: tuple[str, ...] | None = None
+    derived_vars: tuple[str, ...] = _SFH_DERIVED_VARS
 
 
 class _FastPhotGalaxy:
@@ -1019,7 +1032,9 @@ def _compute_posterior_derived(
 
     need_full_sed = full_catalogue or any(v in ("UV_colour", "VJ_colour") for v in vars)
     need_chisq = full_catalogue and photometry is not None and precomputed_chisq is None
-    sfh_vars = [v for v in vars if v in _SFH_DERIVED_SET and v not in param_to_idx]
+    sfh_vars = [v for v in vars if v in _ALL_SFH_DERIVED_SET and v not in param_to_idx]
+    if any(v in _EXTRA_SFH_DERIVED_SET for v in sfh_vars):
+        register_derived_quantities()
 
     # Deduplicate posterior samples (grid sampling with replacement often repeats models)
     uniq_samples, inv = np.unique(samples2d, axis=0, return_inverse=True)
@@ -1233,6 +1248,12 @@ def init_worker(
     _worker_cfg = dict(worker_cfg) if worker_cfg is not None else {}
     _worker_cfg.setdefault("fit_instructions", fit_instructions)
     _worker_cfg.setdefault("model_kwargs", model_kwargs)
+
+    active_fi = _worker_cfg.get("fit_instructions") or {}
+    if "contvz" in active_fi:
+        register_contvz()
+    if any(v in _EXTRA_SFH_DERIVED_SET for v in _worker_cfg.get("vars") or ()):
+        register_derived_quantities()
 
     # Lazily instantiate BagpipesSpecGenerator only if/when fallback evaluation is needed
     worker_spec_gen = None
@@ -1598,15 +1619,17 @@ def fit_single(
 
         if return_derived and derived_slice is not None:
             # Uniform SFH scaling shifts stellar/formed mass by +log10(S) and
-            # scales SFR by *S; ssfr, nsfr, age, tform, tquench, and
-            # mass_weighted_zmet are invariant.
+            # scales SFR quantities (sfr, sfr10, sfr100) by *S; all other SFH
+            # derived quantities are scale-invariant.
             d_sub = derived_slice[chosen_idx].copy()
             if atlas_cfg.scale_models:
-                d_sub[:, _DERIVED_VAR_TO_IDX["stellar_mass"]] += log_scaling
-                d_sub[:, _DERIVED_VAR_TO_IDX["formed_mass"]] += log_scaling
-                d_sub[:, _DERIVED_VAR_TO_IDX["sfr"]] *= chosen_scaling
+                for j, name in enumerate(atlas_cfg.derived_vars):
+                    if name in _MASS_LOG_SCALED_VARS:
+                        d_sub[:, j] += log_scaling
+                    elif name in _FLUX_LINEAR_SCALED_VARS:
+                        d_sub[:, j] *= chosen_scaling
             derived_samples = {
-                name: d_sub[:, j] for j, name in enumerate(_SFH_DERIVED_VARS)
+                name: d_sub[:, j] for j, name in enumerate(atlas_cfg.derived_vars)
             }
     else:
         samples_params = np.zeros((n_posterior, n_params), dtype=float)
@@ -1618,7 +1641,7 @@ def fit_single(
         if return_derived and derived_slice is not None:
             derived_samples = {
                 name: np.full(n_posterior, np.nan, dtype=float)
-                for name in _SFH_DERIVED_VARS
+                for name in atlas_cfg.derived_vars
             }
 
     results = {
@@ -2006,7 +2029,11 @@ def fit_object(
 
     need_full_sed = full_catalogue or any(v in ("UV_colour", "VJ_colour") for v in vars)
 
-    if precomputed_derived is not None and not need_full_sed:
+    if (
+        precomputed_derived is not None
+        and not need_full_sed
+        and all(v in precomputed_derived or v in params for v in vars)
+    ):
         # Fast path: populate all variables directly from precomputed atlas derived arrays
         samples = dict(precomputed_derived)
         for idx, p_name in enumerate(params):
@@ -2178,6 +2205,15 @@ class AtlasFitter:
         ``np.float64``. Pass ``None`` to keep on-disk
         ``float32``/``float64`` dtypes unchanged (other floating dtypes are
         upcast to ``np.float64``).
+    extra_derived : bool or None, optional
+        Controls the extended SFH derived quantities (``sfr10``,
+        ``sfr100``, ``tform10``, ``tform50``, ``tform90``). When ``None``
+        (default), they are auto-detected from the atlas ``derived`` group.
+        When ``True``, they are always included in the output catalogue
+        (reading from the atlas if stored, otherwise evaluating them on
+        unique posterior samples). When ``False``, only the 9 standard
+        `bagpipes` quantities are included even if the atlas stores extra
+        quantities.
 
     Raises
     ------
@@ -2199,6 +2235,7 @@ class AtlasFitter:
         seed: int | None = 2744,
         overwrite: bool = False,
         atlas_dtype: DTypeLike | None = np.float64,
+        extra_derived: bool | None = None,
     ):
         if atlas_dtype is not None and np.dtype(atlas_dtype) not in (
             np.dtype(np.float32),
@@ -2225,6 +2262,8 @@ class AtlasFitter:
         self.fit_instructions = deepcopy(fit_instructions)
         self.n_posterior = 500
         self._atlas_dtype = atlas_dtype
+        self._extra_derived = extra_derived
+        self.derived_vars: tuple[str, ...] = ()
         self.atlas_phot_units: str = "ergscma"
         self.atlas_filt_list: tuple[str, ...] | None = None
         self._atlas_filt_lookup: dict[str, int] | None = None
@@ -2239,6 +2278,10 @@ class AtlasFitter:
         self.cat_path: Path | None = None
 
         self._process_fit_instructions()
+        if "contvz" in self.fit_instructions:
+            register_contvz()
+        if self._extra_derived is True:
+            register_derived_quantities()
 
         self.overwrite = overwrite
         self.full_catalogue = False
@@ -2452,7 +2495,7 @@ class AtlasFitter:
         Load the fit instructions and populate the class attributes.
 
         Delegates parsing to
-        `bagpipes_extended.sed._process_fit_instructions`.
+        `bagpipes_extended._utils._process_fit_instructions`.
         """
         (
             self.params,
@@ -2546,13 +2589,18 @@ class AtlasFitter:
                 param_samples[i] = file[k][:]
 
             derived_atlas: NDArray[np.float64] | None = None
+            derived_vars: tuple[str, ...] = ()
             if "derived" in file:
                 derived_grp = file["derived"]
-                if all(var in derived_grp for var in _SFH_DERIVED_VARS):
-                    derived_atlas = np.empty(
-                        (n_valid, len(_SFH_DERIVED_VARS)), dtype=float
-                    )
-                    for j, var in enumerate(_SFH_DERIVED_VARS):
+                if self._extra_derived is not False and all(
+                    var in derived_grp for var in _ALL_SFH_DERIVED_VARS
+                ):
+                    derived_vars = _ALL_SFH_DERIVED_VARS
+                elif all(var in derived_grp for var in _SFH_DERIVED_VARS):
+                    derived_vars = _SFH_DERIVED_VARS
+                if derived_vars:
+                    derived_atlas = np.empty((n_valid, len(derived_vars)), dtype=float)
+                    for j, var in enumerate(derived_vars):
                         derived_atlas[:, j] = derived_grp[var][:]
 
             line_atlas: NDArray[np.floating] | None = None
@@ -2592,6 +2640,7 @@ class AtlasFitter:
         self.shared_model_atlas = model_atlas
         self.shared_param_samples = param_samples
         self.shared_derived_atlas = derived_atlas
+        self.derived_vars = derived_vars
         self.shared_line_atlas = line_atlas
         self.atlas_line_list = atlas_line_list
         self.n_samples = model_atlas.shape[0]
@@ -2638,6 +2687,7 @@ class AtlasFitter:
             physical_fraction=self.physical_fraction,
             atlas_phot_units=self.atlas_phot_units,
             atlas_line_list=self.atlas_line_list,
+            derived_vars=self.derived_vars,
         )
 
     def _resolve_single_filt_list(
@@ -2742,7 +2792,11 @@ class AtlasFitter:
     def _setup_vars(self):
         """Set up a list of variables to go in the output catalogue."""
         self.vars = self.params.copy()
-        self.vars += list(_SFH_DERIVED_VARS)
+        use_extra = self._extra_derived is True or (
+            self._extra_derived is None
+            and all(v in self.derived_vars for v in _EXTRA_SFH_DERIVED_VARS)
+        )
+        self.vars += list(_ALL_SFH_DERIVED_VARS if use_extra else _SFH_DERIVED_VARS)
 
         if self.full_catalogue:
             self.vars += ["UV_colour", "VJ_colour"]

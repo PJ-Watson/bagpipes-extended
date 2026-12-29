@@ -1,150 +1,122 @@
-"""An extension to `bagpipes.fit_catalogue`."""
-
-from __future__ import absolute_import, division, print_function
+"""
+An extended catalogue fitter building on `bagpipes.catalogue.fit_catalogue`.
+"""
 
 import copy
-import os
 from collections.abc import Callable
-from glob import glob
 
 import numpy as np
 import pandas as pd
-from astropy.table import Table
-from numpy.typing import ArrayLike
-
-# detect if run through mpiexec/mpirun
-try:
-    from mpi4py import MPI
-
-    comm = MPI.COMM_WORLD
-    rank = comm.Get_rank()
-    size = comm.Get_size()
-
-except ImportError:
-    rank = 0
-    size = 1
-
-import bagpipes
 from bagpipes import utils
 from bagpipes.catalogue import fit_catalogue as bagpipes_fit_catalogue
-from bagpipes.input.galaxy import galaxy
+from bagpipes.fitting.fit import fit as bagpipes_fit
+from bagpipes.input.galaxy import galaxy as bagpipes_galaxy
+from numpy.typing import ArrayLike
 
-from bagpipes_extended.sed.continuity_varied_z import contvz
-from bagpipes_extended.sed.galaxies import FitObj, ObsGalaxy
-from bagpipes_extended.sed.plotting import mujy_summary_plot
+from bagpipes_extended.extensions import register_extensions
+from bagpipes_extended.plotting import mujy_summary_plot
+from bagpipes_extended.sfh import compute_contvz_bin_edges
 
-bagpipes.models.star_formation_history.contvz = contvz
-
-__all__ = ["fit_catalogue"]
+__all__ = ["ExtendedFitCatalogue"]
 
 
-class fit_catalogue(bagpipes_fit_catalogue):
+class ExtendedFitCatalogue(bagpipes_fit_catalogue):
     """
-    Fit a model to a catalogue of galaxies. Modified slightly.
+    Fit a model to a catalogue of galaxies using extended `bagpipes` hooks.
+
+    Extends `bagpipes.catalogue.fit_catalogue` with support for the
+    redshift-varying continuity SFH (``contvz``), additional derived SFH
+    quantities (``sfr10``, ``sfr100``, ``tform10``, ``tform50``,
+    ``tform90``), blended emission-line flux fitting, and optional
+    microjansky summary plots.
 
     Parameters
     ----------
-
     IDs : list
         A list of ID numbers for galaxies in the catalogue.
-
     fit_instructions : dict
         A dictionary containing the details of the model to be fitted to
         the data.
-
-    load_data : function
-        Function which takes ID as an argument and returns the model
+    load_data : callable
+        Function which takes ID as an argument and returns the observed
         spectrum and photometry. Spectrum should come first and be an
         array with a column of wavelengths in Angstroms, a column of
         fluxes in erg/s/cm^2/A and a column of flux errors in the same
         units. Photometry should come second and be an array with a
         column of fluxes in microjanskys and a column of flux errors
         in the same units.
-
     spectrum_exists : bool, optional
-        If the objects do not have spectroscopic data set this to False.
-        In this case, load_data should only return photometry.
-
+        If the objects do not have spectroscopic data set this to
+        ``False``. In this case, ``load_data`` should only return
+        photometry. By default ``True``.
     photometry_exists : bool, optional
-        If the objects do not have photometric data set this to False.
-        In this case, load_data should only return a spectrum.
-
+        If the objects do not have photometric data set this to ``False``.
+        In this case, ``load_data`` should only return a spectrum. By
+        default ``True``.
     make_plots : bool, optional
-        Whether to make output plots for each object.
-
-    cat_filt_list : list, optional
-        The filt_list, or list of filt_lists for the catalogue.
-
+        Whether to make output plots for each object. By default ``False``.
+    cat_filt_list : array_like, optional
+        The ``filt_list``, or list of ``filt_list`` for the catalogue.
     vary_filt_list : bool, optional
-        If True, changes the filter list for each object. When True,
-        each entry in cat_filt_list is expected to be a different
-        filt_list corresponding to each object in the catalogue.
-
-    redshifts : list, optional
+        If ``True``, changes the filter list for each object. When
+        ``True``, each entry in ``cat_filt_list`` is expected to be a
+        different filter list corresponding to each object in the
+        catalogue. By default ``False``.
+    redshifts : array_like, optional
         List of values for the redshift for each object to be fixed to.
-
-    redshift_sigma : float, optional
+    redshift_sigma : array_like or float, optional
         If this is set, the redshift for each object will be assigned a
-        Gaussian prior centred on the value in redshifts with this
+        Gaussian prior centred on the value in ``redshifts`` with this
         standard deviation. Hard limits will be placed at 3 sigma.
-
     run : str, optional
         The subfolder into which outputs will be saved, useful e.g. for
-        fitting more than one model configuration to the same data.
-
-    analysis_function : function, optional
-        Specify some function to be run on each completed fit, must
-        take the fit object as its only argument.
-
+        fitting more than one model configuration to the same data. By
+        default ``"."``.
+    analysis_function : callable, optional
+        Specify some function to be run on each completed fit; must take
+        the `bagpipes.fitting.fit.fit` object as its only argument.
     time_calls : bool, optional
         Whether to print information on the average time taken for
-        likelihood calls.
-
+        likelihood calls. By default ``False``.
     n_posterior : int, optional
         How many equally weighted samples should be generated from the
-        posterior once fitting is complete for each object. Default 500.
-
+        posterior once fitting is complete for each object. By default
+        ``500``.
     full_catalogue : bool, optional
-        Adds minimum chi-squared values and rest-frame UVJ mags to the
-        output catalogue, takes extra time, default False.
-
-    load_indices : function | str, optional
+        Adds minimum chi-squared values, rest-frame UVJ colours, extra
+        SFH derived quantities, and continuity bin edges to the output
+        catalogue. By default ``False``.
+    load_indices : callable or str, optional
         Load spectral index information for the galaxy. This can either
         be a function which takes the galaxy ID and returns index values
-        in the same order as they are defined in index_list, or the str
-        `“from_spectrum”`, in which case the code will measure the indices
-        from the observed spectrum for the galaxy.
-
+        in the same order as they are defined in ``index_list``, or the
+        string ``"from_spectrum"``, in which case indices are measured from
+        the observed spectrum.
     index_list : list, optional
-        A list of dicts containining the definitions for spectral indices.
-
+        A list of dicts containing definitions for spectral indices.
     track_backlog : bool, optional
-        When using `mpi_serial`, report the number of objects waiting to
-        be added to the catalogue by the “zero” core that compiles results
-        from all the others. High numbers mean cores are waiting around
-        doing nothing.
-
+        When using ``mpi_serial``, report the number of objects waiting to
+        be added to the catalogue by the zero rank core that compiles
+        results from all the others. By default ``False``.
     spec_units : str, optional
-        Units of the input spectrum, defaults to ergs s^-1 cm^-2 A^-1
-        (`“ergscma”`). Other units (microjanskys; `"mujy"`) will be
-        converted to ergscma by default within the class.
-
+        Units of the input spectrum, defaults to ``"ergscma"``
+        (erg/s/cm^2/A). Other units (microjanskys; ``"mujy"``) are
+        converted to ``"ergscma"`` internally.
     phot_units : str, optional
-        Units of the input photometry, defaults to microjanskys, `“mujy”`.
-        The photometry will be converted to ergscma by default within the
-        class.
-
-    load_line_fluxes : function | str, optional
-        Load observed line fluxes for a galaxy. The function should
-        return a list of line labels in Cloudy format, as well as an
-        array with a column of flux values in erg/s/cm^2/AA and a column
-        of corresponding uncertainties in the same units. It is not
-        recommended to use this functionality at the same time as loading
-        and fitting observed spectroscopic data with the code.
-
+        Units of the input photometry, defaults to ``"mujy"``
+        (microjanskys). Photometry is converted to ``"ergscma"``
+        internally.
+    load_line_fluxes : callable, optional
+        Load observed line fluxes for a galaxy. The function should return
+        a list of line labels in Cloudy format (or sequences of blended
+        line labels), as well as an array with a column of flux values in
+        erg/s/cm^2 and a column of corresponding uncertainties in the same
+        units. It is not recommended to use this functionality at the same
+        time as fitting observed spectroscopic data.
     mujy_plot : bool, optional
         Make an additional plot with the spectrum and photometry in
-        `"mujy"`, alongside the SFH and stellar mass histogram.
+        ``"mujy"``, alongside the SFH and stellar mass histogram. By
+        default ``False``.
     """
 
     def __init__(
@@ -160,7 +132,7 @@ class fit_catalogue(bagpipes_fit_catalogue):
         redshifts: ArrayLike | None = None,
         redshift_sigma: ArrayLike | float | None = None,
         run: str = ".",
-        analysis_function: Callable[[FitObj], None] | None = None,
+        analysis_function: Callable | None = None,
         time_calls: bool = False,
         n_posterior: int = 500,
         full_catalogue: bool = False,
@@ -172,43 +144,33 @@ class fit_catalogue(bagpipes_fit_catalogue):
         load_line_fluxes: Callable[[str], ArrayLike] | None = None,
         mujy_plot: bool = False,
     ):
-
-        self.IDs = np.array(IDs).astype(str)
-        self.fit_instructions = fit_instructions
-        self.load_data = load_data
-        self.spectrum_exists = spectrum_exists
-        self.photometry_exists = photometry_exists
-        self.make_plots = make_plots
-        self.cat_filt_list = cat_filt_list
-        self.vary_filt_list = vary_filt_list
-        self.redshifts = redshifts
-        self.redshift_sigma = redshift_sigma
-        self.run = run
-        self.analysis_function = analysis_function
-        self.time_calls = time_calls
-        self.n_posterior = n_posterior
-        self.full_catalogue = full_catalogue
-        self.load_indices = load_indices
-        self.index_list = index_list
-        self.spec_units = spec_units
-        self.phot_units = phot_units
+        register_extensions()
+        super().__init__(
+            IDs=IDs,
+            fit_instructions=fit_instructions,
+            load_data=load_data,
+            spectrum_exists=spectrum_exists,
+            photometry_exists=photometry_exists,
+            make_plots=make_plots,
+            cat_filt_list=cat_filt_list,
+            vary_filt_list=vary_filt_list,
+            redshifts=redshifts,
+            redshift_sigma=redshift_sigma,
+            run=run,
+            analysis_function=analysis_function,
+            time_calls=time_calls,
+            n_posterior=n_posterior,
+            full_catalogue=full_catalogue,
+            load_indices=load_indices,
+            index_list=index_list,
+            track_backlog=track_backlog,
+            spec_units=spec_units,
+            phot_units=phot_units,
+        )
+        # Upstream bagpipes 1.5.0 accepts track_backlog in __init__ without assigning it.
+        self.track_backlog = track_backlog
         self.load_line_fluxes = load_line_fluxes
         self.mujy_plot = mujy_plot
-
-        self.n_objects = len(self.IDs)
-        self.done = np.zeros(self.IDs.shape[0]).astype(bool)
-        self.cat = None
-        self.vars = None
-
-        # Layout of the saved catalogue file, set once it has been written
-        # in full, after which rows are updated in place (see _save_catalogue).
-        self._cat_layout = None
-
-        # IDs of objects which failed to fit (when using mpi_serial).
-        self.failed = []
-
-        if rank == 0:
-            utils.make_dirs(run=run)
 
     def _run_fit(
         self,
@@ -222,18 +184,16 @@ class fit_catalogue(bagpipes_fit_catalogue):
         device=None,
         dtype=None,
     ):
-        """Fit the specified object and update the catalogue."""
-
-        # Set the correct redshift for this object
+        """
+        Fit the specified object and update the catalogue.
+        """
         self._set_redshift(ID)
 
-        # Get the correct filt_list for this object
         filt_list = self.cat_filt_list
         if self.vary_filt_list:
             filt_list = self.cat_filt_list[np.argmax(self.IDs == ID)]
 
-        # Load up the observational data for this object
-        self.galaxy = ObsGalaxy(
+        self.galaxy = bagpipes_galaxy(
             ID,
             self.load_data,
             filt_list=filt_list,
@@ -246,8 +206,7 @@ class fit_catalogue(bagpipes_fit_catalogue):
             load_line_fluxes=self.load_line_fluxes,
         )
 
-        # Fit the object
-        self.obj_fit = FitObj(
+        self.obj_fit = bagpipes_fit(
             self.galaxy,
             self.fit_instructions,
             run=self.run,
@@ -256,22 +215,26 @@ class fit_catalogue(bagpipes_fit_catalogue):
         )
 
         self.obj_fit.fit(
-            verbose=verbose, n_live=n_live, use_MPI=use_MPI, sampler=sampler, pool=pool
+            verbose=verbose,
+            n_live=n_live,
+            use_MPI=use_MPI,
+            sampler=sampler,
+            pool=pool,
+            n_particles=n_particles,
+            device=device,
+            dtype=dtype,
         )
 
     def _get_catalogue_row(self, ID):
-        """Run any analysis function and plotting for the most recently
-        fitted object, and return its row of the output catalogue as a
-        dictionary of column names and values."""
-
-        # print(self.fit_instructions)
+        """
+        Run post-fit hooks and return the catalogue row dictionary.
+        """
         if self.vars is None:
             self._setup_vars()
 
         if self.analysis_function is not None:
             self.analysis_function(self.obj_fit)
 
-        # Make plots if necessary
         if self.make_plots:
             self.obj_fit.plot_spectrum_posterior()
             self.obj_fit.plot_corner()
@@ -284,10 +247,10 @@ class fit_catalogue(bagpipes_fit_catalogue):
             if "calib" in list(self.obj_fit.fitted_model.fit_instructions):
                 self.obj_fit.plot_calibration()
 
-        # Add fitting results to output catalogue
         # Avoid calculating advanced quantities if already done for plots
-        if self.full_catalogue and not (
-            "spectrum_full" in list(self.obj_fit.posterior.samples)
+        if (
+            self.full_catalogue
+            and "spectrum_full" not in self.obj_fit.posterior.samples
         ):
             self.obj_fit.posterior.get_advanced_quantities()
 
@@ -296,13 +259,10 @@ class fit_catalogue(bagpipes_fit_catalogue):
         row = {}
 
         for v in self.vars:
-
             if v == "UV_colour":
                 values = samples["uvj"][:, 0] - samples["uvj"][:, 1]
-
             elif v == "VJ_colour":
                 values = samples["uvj"][:, 1] - samples["uvj"][:, 2]
-
             else:
                 values = samples[v]
 
@@ -315,27 +275,18 @@ class fit_catalogue(bagpipes_fit_catalogue):
         row["log_evidence_err"] = results["lnz_err"]
 
         if self.full_catalogue and self.photometry_exists:
-
             if self.load_line_fluxes is not None:
-
                 samples["chisq_tot"] = samples["chisq_phot"] + samples["chisq_lines"]
 
                 min_idx = np.argmin(samples["chisq_tot"])
                 row["chisq_tot"] = np.min(samples["chisq_tot"])
-
                 row["chisq_lines"] = samples["chisq_lines"][min_idx]
-                n_lines = np.sum(self.galaxy.line_fluxes[:, 0] != 0.0)
-
-                row["n_lines"] = n_lines
-
+                row["n_lines"] = np.sum(self.galaxy.line_fluxes[:, 0] != 0.0)
                 row["chisq_phot"] = samples["chisq_phot"][min_idx]
-
             else:
                 row["chisq_phot"] = np.min(samples["chisq_phot"])
 
-            n_bands = np.sum(self.galaxy.photometry[:, 1] != 0.0)
-
-            row["n_bands"] = n_bands
+            row["n_bands"] = np.sum(self.galaxy.photometry[:, 1] != 0.0)
 
             if "continuity" in self.fit_instructions:
                 for i, bin_edge_i in enumerate(
@@ -343,60 +294,26 @@ class fit_catalogue(bagpipes_fit_catalogue):
                 ):
                     row[f"bin_edge_{i}"] = bin_edge_i
             elif "contvz" in self.fit_instructions:
-                try:
-                    med_z = np.percentile(samples["redshift"], 50)
-                except:
-                    med_z = row["input_redshift"]
-
-                age_univ = np.floor(
-                    10**9 * np.interp(med_z, utils.z_array, utils.age_at_z)
-                )
-                bin_edges_low = np.atleast_1d(
-                    np.array(self.fit_instructions["contvz"].get("bin_edges_low", [0]))
-                )
-
-                if self.fit_instructions["contvz"].get("bin_frac_high") is not None:
-                    bin_edges_high = (
-                        np.atleast_1d(
-                            np.array(
-                                [
-                                    self.fit_instructions["contvz"].get(
-                                        "bin_frac_high"
-                                    ),
-                                    1.0,
-                                ]
-                            )
-                        )
-                        * age_univ
-                        * 10 ** (-6)
-                    )
+                if "redshift" in samples:
+                    med_z = float(np.percentile(samples["redshift"], 50))
+                elif self.redshifts is not None:
+                    med_z = float(self.redshifts[np.argmax(self.IDs == ID)])
                 else:
-                    bin_edges_high = np.atleast_1d(
-                        np.array(
-                            self.fit_instructions["contvz"].get("bin_edges_high", [0])
-                        )
-                    ) + age_univ * 10 ** (-6)
-                n_bins = self.fit_instructions["contvz"].get("n_bins", 7)
+                    med_z = float(self.fit_instructions["redshift"])
 
-                bin_edges = np.concatenate(
-                    [
-                        bin_edges_low,
-                        np.geomspace(
-                            bin_edges_low[-1],
-                            bin_edges_high[0],
-                            num=n_bins - len(bin_edges_low) - len(bin_edges_high) + 3,
-                        )[1:-1],
-                        bin_edges_high,
-                    ]
-                ).astype(int)
+                age_univ = 10**9 * np.interp(med_z, utils.z_array, utils.age_at_z)
+                bin_edges = compute_contvz_bin_edges(
+                    age_univ, self.fit_instructions["contvz"]
+                )
                 for i, bin_edge_i in enumerate(bin_edges):
                     row[f"bin_edge_{i}"] = bin_edge_i
 
         return row
 
     def _setup_vars(self):
-        """Set up list of variables to go in the output catalogue."""
-
+        """
+        Set up the list of variables to include in the output catalogue.
+        """
         self.vars = copy.copy(self.obj_fit.fitted_model.params)
         self.vars += [
             "stellar_mass",
@@ -422,8 +339,9 @@ class fit_catalogue(bagpipes_fit_catalogue):
             ]
 
     def _setup_catalogue(self):
-        """Set up the initial blank output catalogue."""
-
+        """
+        Set up the initial blank output catalogue.
+        """
         cols = []
         for var in self.vars:
             cols += [var + "_16", var + "_50", var + "_84"]
@@ -447,7 +365,7 @@ class fit_catalogue(bagpipes_fit_catalogue):
                 cols += [
                     f"bin_edge_{i}"
                     for i in np.arange(
-                        self.fit_instructions["contvz"].get("n_bins", -1) + 1
+                        self.fit_instructions["contvz"].get("n_bins", 7) + 1
                     )
                 ]
 

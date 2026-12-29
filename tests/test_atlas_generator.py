@@ -1,5 +1,5 @@
 """
-Unit tests for `bagpipes_extended.sed.atlas_generator`.
+Unit tests for `bagpipes_extended.atlas.generator`.
 """
 
 from collections.abc import Callable, Generator
@@ -14,9 +14,9 @@ import numpy as np
 import pytest
 from bagpipes.fitting.prior import prior
 
-from bagpipes_extended.sed import _SFH_DERIVED_VARS, _get_smm_context
-from bagpipes_extended.sed import atlas_generator as atlas_gen_mod
-from bagpipes_extended.sed.atlas_generator import (
+from bagpipes_extended._utils import _SFH_DERIVED_VARS, _get_smm_context
+from bagpipes_extended.atlas import generator as atlas_gen_mod
+from bagpipes_extended.atlas.generator import (
     AtlasGenerator,
     _build_full_param_vector,
     _extract_sfh_derived,
@@ -255,7 +255,7 @@ def mock_spec_gen_cls() -> Generator[tuple[MagicMock, list[MagicMock]], None, No
         return inst
 
     with patch(
-        "bagpipes_extended.sed.atlas_generator.BagpipesSpecGenerator",
+        "bagpipes_extended.atlas.generator.BagpipesSpecGenerator",
         side_effect=_factory,
     ) as mock_cls:
         yield mock_cls, instances
@@ -808,11 +808,11 @@ class TestAtlasGeneratorGenerationAndWriteSamples:
 
         with (
             patch(
-                "bagpipes_extended.sed.atlas_generator.multiprocessing.Pool",
+                "bagpipes_extended.atlas.generator.multiprocessing.Pool",
                 _SynchronousPool,
             ),
             patch(
-                "bagpipes_extended.sed.atlas_generator.cpu_count",
+                "bagpipes_extended.atlas.generator.cpu_count",
                 return_value=3,
             ),
             AtlasGenerator(
@@ -870,7 +870,7 @@ class TestAtlasGeneratorGenerationAndWriteSamples:
 
         with (
             patch(
-                "bagpipes_extended.sed.atlas_generator.multiprocessing.Pool",
+                "bagpipes_extended.atlas.generator.multiprocessing.Pool",
                 _SynchronousPool,
             ),
             AtlasGenerator(
@@ -1146,7 +1146,7 @@ class TestLineAtlasGeneration:
 
         with (
             patch(
-                "bagpipes_extended.sed.atlas_generator.BagpipesSpecGenerator"
+                "bagpipes_extended.atlas.generator.BagpipesSpecGenerator"
             ) as mock_sg_cls,
             AtlasGenerator(fi, filt_list=["f1", "f2"], line_list=[ha, oiii]) as gen,
         ):
@@ -1212,7 +1212,7 @@ class TestLineAtlasGeneration:
         with (
             SharedMemoryManager(ctx=_get_smm_context()) as smm,
             patch(
-                "bagpipes_extended.sed.atlas_generator.BagpipesSpecGenerator"
+                "bagpipes_extended.atlas.generator.BagpipesSpecGenerator"
             ) as mock_sg_cls,
         ):
             mock_sg = mock_sg_cls.return_value
@@ -1263,3 +1263,82 @@ class TestLineAtlasGeneration:
                 )
             finally:
                 _close_worker_handles()
+
+
+def test_atlas_generator_extra_derived_single_and_parallel(tmp_path: Path) -> None:
+    """
+    Verify ``extra_derived=True`` writes all 14 SFH derived datasets in HDF5.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Built-in pytest temporary directory fixture.
+    """
+    from bagpipes_extended._utils import _ALL_SFH_DERIVED_VARS
+
+    fi = {
+        "redshift": 0.5,
+        "exponential": {
+            "massformed": (8.0, 10.0),
+            "age": (0.2, 1.0),
+            "tau": 0.4,
+            "metallicity": 0.5,
+        },
+    }
+    dummy_sfh = SimpleNamespace(
+        unphysical=False,
+        **{var: float(i + 1) for i, var in enumerate(_ALL_SFH_DERIVED_VARS)},
+    )
+
+    with AtlasGenerator(
+        fi,
+        filt_list=["f1.txt", "f2.txt"],
+        phot_units="ergscma",
+        extra_derived=True,
+    ) as gen:
+        assert gen.derived_vars == _ALL_SFH_DERIVED_VARS
+        with patch(
+            "bagpipes_extended.atlas.generator.BagpipesSpecGenerator"
+        ) as mock_sg_cls:
+            mock_sg = mock_sg_cls.return_value
+            mock_sg.model_gal = SimpleNamespace(sfh=dummy_sfh)
+            mock_sg.sample_phot.return_value = np.array([1.0e-18, 2.0e-18, 0.0])
+            gen.gen_samples(n_samples=4, seed=11, parallel=0, store_derived=True)
+        out_path = tmp_path / "extra_derived.h5"
+        gen.write_samples(out_path)
+
+    with h5py.File(out_path, "r") as h5f:
+        assert "derived" in h5f
+        for i, var in enumerate(_ALL_SFH_DERIVED_VARS):
+            assert var in h5f["derived"]
+            np.testing.assert_allclose(h5f["derived"][var][:], float(i + 1))
+
+    # Verify init_worker registers extra derived quantities and contvz when needed
+    with (
+        SharedMemoryManager(ctx=_get_smm_context()) as smm,
+        patch("bagpipes_extended.atlas.generator.BagpipesSpecGenerator"),
+        patch("bagpipes_extended.atlas.generator.register_contvz") as mock_reg_cvz,
+        patch(
+            "bagpipes_extended.atlas.generator.register_derived_quantities"
+        ) as mock_reg_dq,
+    ):
+        shm_p = smm.SharedMemory(size=2 * 8)
+        shm_m = smm.SharedMemory(size=2 * 3 * 8)
+        shm_d = smm.SharedMemory(size=2 * len(_ALL_SFH_DERIVED_VARS) * 8)
+        try:
+            init_worker(
+                shared_init_params_name=shm_p.name,
+                shared_init_params_shape=(2, 1),
+                shared_model_atlas_name=shm_m.name,
+                shared_model_atlas_shape=(2, 3),
+                fit_instructions={"redshift": 0.5, "contvz": {"n_bins": 5}},
+                model_kwargs={"filt_list": ["f1", "f2"], "phot_units": "ergscma"},
+                prior_args=([(0.1, 1.0)], ["uniform"], [{}]),
+                shared_derived_atlas_name=shm_d.name,
+                shared_derived_atlas_shape=(2, len(_ALL_SFH_DERIVED_VARS)),
+                derived_vars=_ALL_SFH_DERIVED_VARS,
+            )
+            mock_reg_cvz.assert_called_once()
+            mock_reg_dq.assert_called_once()
+        finally:
+            _close_worker_handles()

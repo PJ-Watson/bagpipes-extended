@@ -35,7 +35,7 @@ except Exception:
 
 from numpy.typing import ArrayLike, DTypeLike, NDArray
 
-from bagpipes_extended.sed import _process_fit_instructions
+from bagpipes_extended._utils import _process_fit_instructions
 
 __all__ = ["ExtendedSFH", "ExtendedModelGalaxy", "air_to_vac", "BagpipesSpecGenerator"]
 
@@ -1098,7 +1098,7 @@ class BagpipesSpecGenerator:
         Angstroms). By default ``None``.
     **model_kwargs : dict, optional
         Any additional keyword arguments to pass to
-        `~bagpipes_extended.sed.specgen.ExtendedModelGalaxy`.
+        `~bagpipes_extended.specgen.ExtendedModelGalaxy`.
     """
 
     def __init__(
@@ -1150,7 +1150,7 @@ class BagpipesSpecGenerator:
         Load the fit instructions and populate the class attributes.
 
         Delegates parsing to
-        `bagpipes_extended.sed._process_fit_instructions`.
+        `bagpipes_extended._utils._process_fit_instructions`.
         """
         (
             self.params,

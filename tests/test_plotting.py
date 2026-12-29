@@ -1,5 +1,5 @@
 """
-Unit tests for `bagpipes_extended.sed.plotting`.
+Unit tests for `bagpipes_extended.plotting`.
 """
 
 import ast
@@ -14,7 +14,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 
-from bagpipes_extended.sed.plotting import (
+from bagpipes_extended.plotting import (
     _hist1d,
     mujy_summary_plot,
     setup_aanda_style,
@@ -233,7 +233,6 @@ class TestPlottingFixes:
             Path(__file__).resolve().parents[1]
             / "src"
             / "bagpipes_extended"
-            / "sed"
             / "plotting.py"
         )
         source = plotting_path.read_text(encoding="utf-8")
