@@ -46,16 +46,15 @@ python setup.py build_ext --inplace
 - **Python** 3.11 or later
 - **bagpipes** 1.5.0 or later (along with its required stellar and nebular model grids; see the [bagpipes documentation](https://bagpipes.readthedocs.io/en/latest) for installation)
 - **NumPy** 2.0 or later
-- **SciPy**
+- **SciPy** 1.14 or later
 - **Astropy** 6.1 or later
 - **Matplotlib** 3.9 or later
-- **h5py**, **pandas**, **psutil**, **spectres**, and **tqdm** 4.66 or later
+- **h5py**, **pandas**, **psutil**, **spectres** 3.0.0 or later, **threadpoolctl**, and **tqdm** 4.66 or later
 - **Cython** 3.0 or later and a C compiler *(build-time)*
 
 ### Optional Packages
 
-- **grizli**: used automatically when installed for faster flux-conserving spectral resampling in `bagpipes_extended.specgen`, otherwise this falls back to `spectres`.
-- **threadpoolctl**: caps BLAS/OpenMP thread counts inside multiprocessing worker pools when installed.
+- **grizli** (`pip install ".[grizli]"`): used automatically when installed for faster flux-conserving spectral resampling in `bagpipes_extended.specgen`, otherwise this falls back to `spectres`.
 
 
 ## Quickstart
