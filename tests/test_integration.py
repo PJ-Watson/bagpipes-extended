@@ -421,3 +421,135 @@ def test_end_to_end_unscaled_fixed_mass_to_bagpipes_posterior(
         gal.photometry[:, 1],
         rtol=0.10,
     )
+
+
+def test_end_to_end_joint_photometry_and_emission_lines(
+    broadband_filters: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verify end-to-end factored atlas fitting with blended emission lines.
+
+    Generates a nebular atlas with ``line_list`` using `AtlasGenerator`,
+    fits synthetic photometry plus an unblended H-alpha line and a blended
+    ``([O III], H-beta)`` entry with `AtlasFitter`, and confirms
+    posterior compatibility with `bagpipes.fitting.posterior`.
+
+    Parameters
+    ----------
+    broadband_filters : list of str
+        Temporary broadband top-hat filter paths.
+    tmp_path : pathlib.Path
+        Built-in pytest temporary directory fixture.
+    monkeypatch : pytest.MonkeyPatch
+        Pytest fixture used to switch working directory for `bagpipes`.
+    """
+    ha = "H  1  6562.80A"
+    oiii = "O  3  5006.84A"
+    hb = "H  1  4861.32A"
+    line_list = [ha, oiii, hb]
+
+    fit_instructions: dict[str, Any] = {
+        "redshift": 1.2,
+        "exponential": {
+            "age": (0.1, 2.0),
+            "tau": 0.5,
+            "metallicity": 0.5,
+            "massformed": (8.0, 11.5),
+        },
+        "nebular": {"logU": -2.5},
+        "dust": {"type": "Calzetti", "Av": 0.2},
+    }
+    true_mass = 9.8
+    true_age = 0.6
+    true_comps = {
+        "redshift": 1.2,
+        "exponential": {
+            "age": true_age,
+            "tau": 0.5,
+            "metallicity": 0.5,
+            "massformed": true_mass,
+        },
+        "nebular": {"logU": -2.5},
+        "dust": {"type": "Calzetti", "Av": 0.2},
+    }
+    synth = bagpipes.model_galaxy(
+        true_comps, filt_list=broadband_filters, phot_units="ergscma"
+    )
+    obs_phot = np.column_stack(
+        [synth.photometry, np.maximum(synth.photometry * 0.05, 1e-22)]
+    )
+    ha_flux = float(synth.line_fluxes[ha])
+    blend_flux = float(synth.line_fluxes[oiii] + synth.line_fluxes[hb])
+    obs_lines = np.array(
+        [
+            [ha_flux, max(ha_flux * 0.05, 1e-20)],
+            [blend_flux, max(blend_flux * 0.05, 1e-20)],
+        ],
+        dtype=np.float64,
+    )
+    line_labels = [ha, [oiii, hb]]
+
+    atlas_path = tmp_path / "atlas_emlines.h5"
+    out_path = tmp_path / "out_emlines"
+    n_post = 40
+
+    with AtlasGenerator(
+        fit_instructions,
+        filt_list=broadband_filters,
+        phot_units="ergscma",
+        line_list=line_list,
+    ) as gen:
+        gen.gen_samples(
+            n_samples=32,
+            seed=13,
+            parallel=0,
+            sampling="sobol",
+            store_derived=True,
+        )
+        gen.write_samples(atlas_path, atlas_dtype=np.float32)
+
+    with AtlasFitter(
+        fit_instructions,
+        atlas_path=atlas_path,
+        out_path=out_path,
+        seed=23,
+        overwrite=True,
+        atlas_dtype=None,
+    ) as fitter:
+        assert fitter.shared_line_atlas is not None
+        assert fitter.shared_line_atlas.dtype == np.float32
+        fitter.fit_catalogue(
+            IDs=["el_gal"],
+            load_data=lambda _: obs_phot,
+            cat_filt_list=broadband_filters,
+            run="e2e_lines",
+            n_posterior=n_post,
+            full_catalogue=True,
+            parallel=0,
+            phot_units="ergscma",
+            load_line_fluxes=lambda _: (line_labels, obs_lines),
+        )
+
+    cat = Table.read(out_path / "pipes" / "cats" / "e2e_lines.fits")
+    row = cat[0]
+    assert int(row["n_lines"]) == 2
+    assert np.isfinite(row["chisq_lines"])
+    assert np.isfinite(row["chisq_tot"])
+    assert abs(row["exponential:massformed_50"] - true_mass) < 0.2
+    assert abs(row["exponential:age_50"] - true_age) < 0.35
+
+    monkeypatch.chdir(out_path)
+    gal = bagpipes.galaxy(
+        "el_gal",
+        lambda _: obs_phot,
+        filt_list=broadband_filters,
+        spectrum_exists=False,
+        photometry_exists=True,
+        phot_units="ergscma",
+        out_units="ergscma",
+    )
+    post = bagpipes.fitting.posterior(gal, run="e2e_lines", n_samples=n_post)
+    assert "exponential:massformed" in post.samples
+    assert np.all(np.isfinite(post.samples["exponential:massformed"]))

@@ -554,6 +554,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         cont_only: bool = False,
         rm_line: list[str] | str | None = None,
         fast_spec_only: bool = True,
+        compute_lines: bool = False,
     ):
         """
         Update the model outputs based on ``model_components``.
@@ -574,17 +575,22 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
             The names of one or more lines to exclude from the model
             spectrum, based on the `Cloudy <https://www.nublado.org/>`__
             naming convention (see `here
-            <https://bagpipes.readthedocs.io/en/latest/model_galaxies.html#getting-observables-line-fluxes>`__
+            <https://bagpipes.readthedocs.io/en/latest/model_galaxies.html\
+            #getting-observables-line-fluxes>`__
             for more details). By default ``None``.
         fast_spec_only : bool, optional
             Only perform the operations necessary to generate a model
             spectrum (i.e. do not calculate derived quantities). By
             default ``True``.
+        compute_lines : bool, optional
+            If ``True``, always evaluate integrated emission-line fluxes
+            and store them on ``self._em_lines``. By default ``False``.
         """
 
         self._uvj = None
         self._use_exact_line_phot = False
         self._use_exact_line_phot_uvj = False
+        self._em_lines: NDArray[np.float64] | None = None
 
         self.model_comp = model_components
         self.sfh.update(model_components, fast_spec_only)
@@ -611,6 +617,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
                 cont_only=cont_only,
                 rm_line=rm_line,
                 fast_spec_only=fast_spec_only,
+                compute_lines=compute_lines,
             )
 
         if self.spec_wavs is not None:
@@ -670,6 +677,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         cont_only: bool = False,
         rm_line: list[str] | str | None = None,
         fast_spec_only: bool = True,
+        compute_lines: bool = False,
     ):
         """
         Calculate a full model spectrum given a set of model components.
@@ -692,12 +700,16 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
             The names of one or more lines to exclude from the model
             spectrum, based on the `Cloudy <https://www.nublado.org/>`__
             naming convention (see `here
-            <https://bagpipes.readthedocs.io/en/latest/model_galaxies.html#getting-observables-line-fluxes>`__
+            <https://bagpipes.readthedocs.io/en/latest/model_galaxies.html\
+            #getting-observables-line-fluxes>`__
             for more details). By default ``None``.
         fast_spec_only : bool, optional
             Only perform the operations necessary to generate a model
             spectrum (i.e. do not calculate derived quantities). By
             default ``True``.
+        compute_lines : bool, optional
+            If ``True``, always evaluate integrated emission-line fluxes
+            and store them on ``self._em_lines``. By default ``False``.
         """
 
         rm_line_idxs = _resolve_line_indices(rm_line)
@@ -719,6 +731,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
 
         need_lines = (
             (not fast_spec_only)
+            or compute_lines
             or (self.spec_wavs is not None)
             or (has_neb and bool(rm_line_idxs))
             or (
@@ -936,6 +949,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
 
         if need_lines:
             em_lines *= (3.826 * 10**33) / self.lum_flux
+            self._em_lines = em_lines
             if (not fast_spec_only) or (self.spec_wavs is not None):
                 self.line_fluxes = dict(zip(config.line_names, em_lines))
 
@@ -962,7 +976,7 @@ class ExtendedModelGalaxy(BagpipesModelGalaxy):
         Returns
         -------
         ndarray of float or None
-            Rest-frame UVJ fluxes when ``uvj=True``; otherwise ``None``
+            Rest-frame UVJ fluxes when ``uvj=True``, otherwise ``None``
             (stores the result in ``self.photometry``).
         """
         unit_conv = "cgs_to_mujy" if (self.phot_units == "mujy" or uvj) else None
@@ -1203,7 +1217,7 @@ class BagpipesSpecGenerator(object):
             spectrum, based on the `Cloudy <https://www.nublado.org/>`__
             naming convention (see `here
             <https://bagpipes.readthedocs.io/en/latest/model_galaxies.html\
-#getting-observables-line-fluxes>`__
+            #getting-observables-line-fluxes>`__
             for more details). By default ``None``.
         return_line_fluxes : bool, optional
             If ``True``, return the total line flux for all lines named in
@@ -1495,6 +1509,7 @@ class BagpipesSpecGenerator(object):
         return_sfh_unphysical: bool = True,
         fast_spec_only: bool = True,
         out: np.ndarray | None = None,
+        compute_lines: bool = False,
     ) -> np.ndarray:
         """
         Regenerate a model spectrum from a sampled parameter vector.
@@ -1513,6 +1528,10 @@ class BagpipesSpecGenerator(object):
         out : ndarray of float, optional
             If not ``None``, the output spectrum will be placed in this
             array.
+        compute_lines : bool, optional
+            If ``True``, ensure integrated emission-line fluxes are
+            evaluated and stored on ``self.model_gal._em_lines``. By
+            default ``False``.
 
         Returns
         -------
@@ -1528,8 +1547,22 @@ class BagpipesSpecGenerator(object):
             self.model_gal = ExtendedModelGalaxy(
                 new_comps, spec_wavs=self.spec_wavs, **self.model_kwargs
             )
+            if (
+                compute_lines
+                and self.model_gal._em_lines is None
+                and not self.model_gal.sfh.unphysical
+            ):
+                self.model_gal.update(
+                    new_comps,
+                    fast_spec_only=fast_spec_only,
+                    compute_lines=True,
+                )
         else:
-            self.model_gal.update(new_comps, fast_spec_only=fast_spec_only)
+            self.model_gal.update(
+                new_comps,
+                fast_spec_only=fast_spec_only,
+                compute_lines=compute_lines,
+            )
 
         if fast_spec_only:
             if self.model_gal.sfh.unphysical and not self.model_gal.agn:

@@ -7,6 +7,7 @@ clarity, and any use of this module should cite
 `Carnall+18 <https://ui.adsabs.harvard.edu/abs/2018MNRAS.480.4379C>`__.
 """
 
+import ast
 import atexit
 import multiprocessing
 import os
@@ -36,7 +37,7 @@ from scipy.stats import expon
 from scipy.stats import t as student_t
 from tqdm import tqdm
 
-from bagpipes_extended.c_utils import calc_scaling_and_chisq
+from bagpipes_extended.c_utils import calc_linear_stats, calc_scaling_and_chisq
 from bagpipes_extended.sed import (
     _DERIVED_VAR_TO_IDX,
     _SFH_DERIVED_SET,
@@ -52,6 +53,158 @@ from bagpipes_extended.sed.specgen import (
 )
 
 __all__ = ["AtlasFitter", "inspect_atlas"]
+
+
+def _parse_line_list_attr(raw_attr: Any) -> tuple[str, ...]:
+    """
+    Parse the HDF5 ``line_list`` attribute into a tuple of line names.
+
+    Parameters
+    ----------
+    raw_attr : str or bytes
+        Serialised Python sequence stored in the atlas ``line_list``
+        attribute.
+
+    Returns
+    -------
+    tuple of str
+        Ordered Cloudy emission-line names.
+
+    Raises
+    ------
+    ValueError
+        If the parsed attribute is not a list or tuple.
+    """
+    if isinstance(raw_attr, bytes):
+        raw_attr = raw_attr.decode("utf-8")
+    parsed = ast.literal_eval(raw_attr)
+    if not isinstance(parsed, (list, tuple)):
+        raise ValueError("Atlas `line_list` attribute must be a list or tuple.")
+    return tuple(str(x) for x in parsed)
+
+
+def _coerce_atlas_dtype(
+    arr: NDArray[np.floating], target_dtype: np.dtype | None
+) -> NDArray[np.floating]:
+    """
+    Ensure an atlas array is C-contiguous with a supported floating dtype.
+
+    Parameters
+    ----------
+    arr : ndarray of float
+        Input atlas array loaded from HDF5.
+    target_dtype : numpy.dtype or None
+        Requested target dtype, or ``None`` to preserve ``float32`` /
+        ``float64`` and upcast other dtypes to ``float64``.
+
+    Returns
+    -------
+    ndarray of float
+        C-contiguous array with the resolved floating dtype.
+    """
+    if target_dtype is not None:
+        if arr.dtype != target_dtype:
+            return np.ascontiguousarray(arr, dtype=target_dtype)
+        return arr
+    if arr.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
+        return np.ascontiguousarray(arr, dtype=np.float64)
+    return arr
+
+
+def _solve_joint_scaling_and_chisq(
+    atlas_slice: NDArray[np.floating],
+    obs_flux: NDArray[np.float64],
+    obs_inv_var: NDArray[np.float64],
+    line_models: NDArray[np.float64],
+    line_obs_flux: NDArray[np.float64],
+    inv_sigma_sq_lines: NDArray[np.float64],
+    a_lo: float,
+    a_hi: float,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """
+    Compute bounded optimal scaling and joint chi2 for photometry and lines.
+
+    Parameters
+    ----------
+    atlas_slice : ndarray of float, shape (n_slice, n_bands)
+        Photometry model slice.
+    obs_flux : ndarray of float64, shape (n_bands,)
+        Observed photometric fluxes.
+    obs_inv_var : ndarray of float64, shape (n_bands,)
+        Inverse variance weights for photometry.
+    line_models : ndarray of float64, shape (n_slice, n_obs_lines)
+        Model emission-line fluxes.
+    line_obs_flux : ndarray of float64, shape (n_obs_lines,)
+        Observed emission-line fluxes.
+    inv_sigma_sq_lines : ndarray of float64, shape (n_obs_lines,)
+        Inverse variance weights for emission lines.
+    a_lo : float
+        Lower bound on the allowed scaling factor.
+    a_hi : float
+        Upper bound on the allowed scaling factor.
+
+    Returns
+    -------
+    a_star : ndarray of float64, shape (n_slice,)
+        Unconstrained non-negative optimal scaling factor (``0.0`` when
+        inactive).
+    chisq_eff : ndarray of float64, shape (n_slice,)
+        Joint chi-squared evaluated at the clamped scaling factor.
+    denom : ndarray of float64, shape (n_slice,)
+        Combined weighted model norm across photometry and emission lines.
+    """
+    num_p, denom_p, obs_norm_p = calc_linear_stats(atlas_slice, obs_flux, obs_inv_var)
+    num_l, denom_l, obs_norm_l = calc_linear_stats(
+        line_models, line_obs_flux, inv_sigma_sq_lines
+    )
+    num_tot = num_p + num_l
+    denom = denom_p + denom_l
+    obs_norm_tot = obs_norm_p + obs_norm_l
+
+    n_slice = int(atlas_slice.shape[0])
+    a_star = np.zeros(n_slice, dtype=np.float64)
+    chisq_eff = np.full(n_slice, obs_norm_tot, dtype=np.float64)
+    active_mask = (num_tot > 0.0) & (denom > 0.0)
+    if np.any(active_mask):
+        a_val = num_tot[active_mask] / denom[active_mask]
+        a_star[active_mask] = a_val
+        chi2_val = np.maximum(obs_norm_tot - a_val * num_tot[active_mask], 0.0)
+        a_c = np.clip(a_val, a_lo, a_hi)
+        d_a = a_c - a_val
+        chisq_eff[active_mask] = chi2_val + denom[active_mask] * (d_a * d_a)
+    return a_star, chisq_eff, denom
+
+
+def _sample_scaled_chisq(
+    models: NDArray[np.floating],
+    obs: NDArray[np.float64],
+    inv_var: NDArray[np.float64],
+    scaling: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """
+    Evaluate weighted chi-squared for scaled model rows in float64.
+
+    Parameters
+    ----------
+    models : ndarray of float, shape (n_posterior, n_obs)
+        Selected model rows.
+    obs : ndarray of float64, shape (n_obs,)
+        Observed values.
+    inv_var : ndarray of float64, shape (n_obs,)
+        Inverse variance weights.
+    scaling : ndarray of float64, shape (n_posterior,)
+        Per-sample multiplicative scaling factors.
+
+    Returns
+    -------
+    ndarray of float64, shape (n_posterior,)
+        Per-sample chi-squared values.
+    """
+    scaled = models.astype(np.float64, copy=False) * scaling[:, np.newaxis]
+    return np.sum(
+        (scaled - obs[np.newaxis, :]) ** 2 * inv_var[np.newaxis, :],
+        axis=1,
+    )
 
 
 def inspect_atlas(atlas_path: PathLike) -> dict[str, Any]:
@@ -153,6 +306,17 @@ def inspect_atlas(atlas_path: PathLike) -> dict[str, Any]:
         derived_vars = tuple(h5f["derived"].keys()) if "derived" in h5f else ()
         has_derived = all(v in derived_vars for v in _SFH_DERIVED_VARS)
 
+        if "line_atlas" in h5f and "line_list" in h5f.attrs:
+            line_list: tuple[str, ...] | None = _parse_line_list_attr(
+                h5f.attrs["line_list"]
+            )
+            n_lines = int(h5f["line_atlas"].shape[1])
+            has_lines = True
+        else:
+            line_list = None
+            n_lines = 0
+            has_lines = False
+
     return {
         "path": atlas_file,
         "n_samples": n_samples,
@@ -174,6 +338,9 @@ def inspect_atlas(atlas_path: PathLike) -> dict[str, Any]:
         "z_range": z_range,
         "has_derived": has_derived,
         "derived_vars": derived_vars,
+        "has_lines": has_lines,
+        "line_list": line_list,
+        "n_lines": n_lines,
     }
 
 
@@ -184,6 +351,8 @@ shm_model_atlas = None
 shared_model_atlas: NDArray[np.floating] | None = None
 shm_derived_atlas = None
 shared_derived_atlas: NDArray[np.float64] | None = None
+shm_line_atlas = None
+shared_line_atlas: NDArray[np.floating] | None = None
 worker_spec_gen: BagpipesSpecGenerator | None = None
 _worker_cfg: dict = {}
 _threadpool_limiter = None
@@ -225,6 +394,9 @@ class _AtlasConfig:
     atlas_phot_units : str
         Photometry units stored in ``model_atlas`` (``"ergscma"`` or
         ``"mujy"``).
+    atlas_line_list : tuple of str or None
+        Ordered Cloudy emission-line names stored in ``line_atlas``, or
+        ``None`` when no line atlas is present.
     """
 
     params: tuple[str, ...]
@@ -238,6 +410,7 @@ class _AtlasConfig:
     scale_models: bool = False
     physical_fraction: float = 1.0
     atlas_phot_units: str = "ergscma"
+    atlas_line_list: tuple[str, ...] | None = None
 
 
 class _FastPhotGalaxy:
@@ -720,6 +893,81 @@ def _derive_object_seed(base_seed: int | None, ID: str) -> int | None:
         return base_seed + zlib.crc32(str(ID).encode("utf-8"))
 
 
+def _build_line_models_and_obs(
+    line_slice: NDArray[np.floating],
+    atlas_line_list: tuple[str, ...],
+    line_labels: Sequence[str | Sequence[str]],
+    line_fluxes: ArrayLike,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """
+    Construct (possibly blended) model line-flux columns and obs vectors.
+
+    Parameters
+    ----------
+    line_slice : ndarray of float, shape (n_slice, n_atlas_lines)
+        Atlas emission-line fluxes in erg/s/cm^2 for the active redshift
+        slice.
+    atlas_line_list : tuple of str
+        Ordered Cloudy line names corresponding to columns of
+        ``line_slice``.
+    line_labels : sequence of str or sequence of str
+        Observed line identifiers in Cloudy format. Each element may be a
+        single line name or a sequence of line names to sum (blended).
+    line_fluxes : array_like of float, shape (n_obs_lines, 2)
+        Observed line fluxes and uncertainties in erg/s/cm^2.
+
+    Returns
+    -------
+    line_models : ndarray of float64, shape (n_slice, n_obs_lines)
+        C-contiguous model line-flux array matching ``line_labels``.
+    obs_flux_lines : ndarray of float64, shape (n_obs_lines,)
+        Observed emission-line fluxes.
+    obs_err_lines : ndarray of float64, shape (n_obs_lines,)
+        Observed emission-line flux uncertainties.
+
+    Raises
+    ------
+    ValueError
+        If ``line_labels`` contains an empty entry or a line name absent
+        from ``atlas_line_list``, or if ``line_fluxes`` does not have shape
+        ``(len(line_labels), 2)``.
+    """
+    n_slice = int(line_slice.shape[0])
+    labels_list = list(line_labels)
+    n_obs = len(labels_list)
+
+    if n_obs == 0:
+        empty_1d = np.empty(0, dtype=np.float64)
+        return np.empty((n_slice, 0), dtype=np.float64), empty_1d, empty_1d
+
+    flux_arr = np.asarray(line_fluxes, dtype=np.float64)
+    if flux_arr.shape != (n_obs, 2):
+        raise ValueError(
+            f"Expected `line_fluxes` with shape ({n_obs}, 2), got {flux_arr.shape}."
+        )
+
+    line_to_col = {name: idx for idx, name in enumerate(atlas_line_list)}
+    line_models = np.zeros((n_slice, n_obs), dtype=np.float64)
+    for j, entry in enumerate(labels_list):
+        group = (entry,) if isinstance(entry, str) else tuple(str(x) for x in entry)
+        if not group:
+            raise ValueError(f"`line_labels[{j}]` must not be empty.")
+        missing = [name for name in group if name not in line_to_col]
+        if missing:
+            raise ValueError(
+                f"Emission line(s) {missing} in `line_labels[{j}]` are not present "
+                f"in the atlas `line_list`: {list(atlas_line_list)}."
+            )
+        for name in group:
+            line_models[:, j] += line_slice[:, line_to_col[name]]
+
+    return (
+        np.ascontiguousarray(line_models, dtype=np.float64),
+        np.ascontiguousarray(flux_arr[:, 0], dtype=np.float64),
+        np.ascontiguousarray(flux_arr[:, 1], dtype=np.float64),
+    )
+
+
 def _compute_posterior_derived(
     spec_gen: BagpipesSpecGenerator,
     samples2d: NDArray[np.floating],
@@ -864,6 +1112,9 @@ def init_worker(
     fit_instructions: dict | None = None,
     model_kwargs: dict | None = None,
     worker_cfg: dict | None = None,
+    shared_line_atlas_name: str | None = None,
+    shared_line_atlas_shape: tuple[int, ...] | None = None,
+    shared_line_atlas_dtype: str = "float64",
 ):
     """
     Initialise global objects within an isolated worker process.
@@ -908,6 +1159,15 @@ def init_worker(
     worker_cfg : dict, optional
         Static catalogue-level configuration cached in the worker process
         for use by `_fit_object_task`. By default ``None``.
+    shared_line_atlas_name : str, optional
+        The name of the shared memory block holding precomputed
+        emission-line fluxes. By default ``None``.
+    shared_line_atlas_shape : tuple of int, optional
+        The shape of the shared emission-line atlas array,
+        ``(n_samples, n_lines)``. By default ``None``.
+    shared_line_atlas_dtype : str, optional
+        The NumPy dtype string of the shared emission-line atlas. By
+        default ``"float64"``.
     """
     global _threadpool_limiter
     try:
@@ -954,6 +1214,21 @@ def init_worker(
         shm_derived_atlas = None
         shared_derived_atlas = None
 
+    global shm_line_atlas, shared_line_atlas
+    if shared_line_atlas_name is not None and shared_line_atlas_shape is not None:
+        shm_line_atlas = shared_memory.SharedMemory(
+            name=shared_line_atlas_name, create=False
+        )
+        atexit.register(shm_line_atlas.close)
+        shared_line_atlas = np.ndarray(
+            shared_line_atlas_shape,
+            dtype=np.dtype(shared_line_atlas_dtype),
+            buffer=shm_line_atlas.buf,
+        )
+    else:
+        shm_line_atlas = None
+        shared_line_atlas = None
+
     global _worker_cfg, worker_spec_gen
     _worker_cfg = dict(worker_cfg) if worker_cfg is not None else {}
     _worker_cfg.setdefault("fit_instructions", fit_instructions)
@@ -974,6 +1249,9 @@ def fit_single(
     derived_atlas: NDArray[np.floating] | None = None,
     return_derived: bool = False,
     band_indices: Sequence[int] | None = None,
+    line_atlas: NDArray[np.floating] | None = None,
+    line_labels: Sequence[str | Sequence[str]] | None = None,
+    line_fluxes: ArrayLike | None = None,
 ) -> dict | tuple[dict, dict[str, NDArray[np.float64]] | None]:
     """
     Fit a single `bagpipes.galaxy` (or `_FastPhotGalaxy`) object.
@@ -1015,6 +1293,16 @@ def fit_single(
         corresponding column in ``model_atlas``. When ``None`` (default),
         ``galaxy.photometry`` must match all columns of ``model_atlas`` in
         order.
+    line_atlas : ndarray of float, shape (n_samples, n_atlas_lines), optional
+        Precomputed emission-line flux atlas in erg/s/cm^2. If ``None``
+        (default), the worker global ``shared_line_atlas`` is used.
+    line_labels : sequence of str or sequence of str, optional
+        Observed Cloudy emission-line identifiers (single names or groups
+        of blended lines to sum). Must be provided together with
+        ``line_fluxes``. By default ``None``.
+    line_fluxes : array_like of float, shape (n_obs_lines, 2), optional
+        Observed emission-line fluxes and uncertainties in erg/s/cm^2.
+        Must be provided together with ``line_labels``. By default ``None``.
 
     Returns
     -------
@@ -1043,6 +1331,21 @@ def fit_single(
         param_samples = shared_param_samples
     if derived_atlas is None:
         derived_atlas = shared_derived_atlas
+    if line_atlas is None:
+        line_atlas = shared_line_atlas
+
+    use_lines = (line_labels is not None) or (line_fluxes is not None)
+    if use_lines:
+        if line_labels is None or line_fluxes is None:
+            raise ValueError(
+                "Both `line_labels` and `line_fluxes` must be provided for "
+                "emission-line fitting."
+            )
+        if line_atlas is None or atlas_cfg.atlas_line_list is None:
+            raise ValueError(
+                "Emission-line fitting requires an atlas with `line_atlas` and "
+                "`line_list` metadata."
+            )
 
     if hasattr(galaxy, "out_units") and galaxy.out_units != atlas_cfg.atlas_phot_units:
         raise ValueError(
@@ -1062,6 +1365,7 @@ def fit_single(
         atlas_slice = model_atlas
         param2d = param_samples
         derived_slice = derived_atlas
+        line_slice = line_atlas if use_lines else None
     else:
         z_col = param_samples[atlas_cfg.z_sampled_idx]
         z_lo = int(np.searchsorted(z_col, z_range[0], side="left"))
@@ -1074,6 +1378,7 @@ def fit_single(
         atlas_slice = model_atlas[z_lo:z_hi]
         param2d = param_samples[:, z_lo:z_hi]
         derived_slice = derived_atlas[z_lo:z_hi] if derived_atlas is not None else None
+        line_slice = line_atlas[z_lo:z_hi] if use_lines else None
 
     n_obs_bands = int(galaxy.photometry.shape[0])
     n_atlas_bands = int(atlas_slice.shape[1])
@@ -1107,6 +1412,24 @@ def fit_single(
     n_slice = int(atlas_slice.shape[0])
     n_params = len(atlas_cfg.params)
 
+    has_active_lines = False
+    line_models: NDArray[np.float64] | None = None
+    line_obs_flux: NDArray[np.float64] | None = None
+    inv_sigma_sq_lines: NDArray[np.float64] | None = None
+    K_tot = K_phot
+    if use_lines:
+        line_models, line_obs_flux, line_obs_err = _build_line_models_and_obs(
+            line_slice, atlas_cfg.atlas_line_list, line_labels, line_fluxes
+        )
+        if line_obs_flux.size > 0:
+            has_active_lines = True
+            sigma_sq_lines = line_obs_err**2
+            K_lines = float(-0.5 * np.sum(np.log(2.0 * np.pi * sigma_sq_lines)))
+            inv_sigma_sq_lines = np.ascontiguousarray(
+                1.0 / sigma_sq_lines, dtype=np.float64
+            )
+            K_tot = K_phot + K_lines
+
     lnz = np.nan
     lnz_err = np.nan
     n_eff = 0.0
@@ -1122,9 +1445,26 @@ def fit_single(
         a_lo = 10.0**dm_lo
         a_hi = 10.0**dm_hi
 
-        a_star, chisq_eff, denom = calc_scaling_and_chisq(
-            atlas_slice, obs_flux, obs_inv_var, scale_models=True, a_lo=a_lo, a_hi=a_hi
-        )
+        if has_active_lines:
+            a_star, chisq_eff, denom = _solve_joint_scaling_and_chisq(
+                atlas_slice,
+                obs_flux,
+                obs_inv_var,
+                line_models,
+                line_obs_flux,
+                inv_sigma_sq_lines,
+                a_lo,
+                a_hi,
+            )
+        else:
+            a_star, chisq_eff, denom = calc_scaling_and_chisq(
+                atlas_slice,
+                obs_flux,
+                obs_inv_var,
+                scale_models=True,
+                a_lo=a_lo,
+                a_hi=a_hi,
+            )
         pos_mask = (
             (a_star > 0.0)
             & np.isfinite(a_star)
@@ -1157,18 +1497,26 @@ def fit_single(
                 log_w = -0.5 * (chisq_eff[valid_idx] - chisq_min) + log_laplace
                 fin_mask, unnorm_weights, weight_sum, n_eff, lnz, lnz_err = (
                     _compute_evidence_and_weights(
-                        log_w, K_phot, chisq_min, n_slice, atlas_cfg.physical_fraction
+                        log_w, K_tot, chisq_min, n_slice, atlas_cfg.physical_fraction
                     )
                 )
                 valid_idx = valid_idx[fin_mask]
         else:
             finite_chisq = np.isfinite(chisq_eff)
             fallback_min = float(np.min(chisq_eff, where=finite_chisq, initial=np.inf))
-            lnz = K_phot - 0.5 * fallback_min if np.isfinite(fallback_min) else np.nan
+            lnz = K_tot - 0.5 * fallback_min if np.isfinite(fallback_min) else np.nan
     else:
-        _, chisq_eff, _ = calc_scaling_and_chisq(
+        _, chisq_phot_all, _ = calc_scaling_and_chisq(
             atlas_slice, obs_flux, obs_inv_var, scale_models=False
         )
+        if has_active_lines:
+            _, chisq_lines_all, _ = calc_scaling_and_chisq(
+                line_models, line_obs_flux, inv_sigma_sq_lines, scale_models=False
+            )
+            chisq_eff = chisq_phot_all + chisq_lines_all
+        else:
+            chisq_lines_all = None
+            chisq_eff = chisq_phot_all
         valid_mask = np.isfinite(chisq_eff)
         chisq_min = float(np.min(chisq_eff, where=valid_mask, initial=np.inf))
         if np.isfinite(chisq_min) and n_slice > 0:
@@ -1177,12 +1525,14 @@ def fit_single(
             log_w = -0.5 * shift_chisq[valid_idx]
             fin_mask, unnorm_weights, weight_sum, n_eff, lnz, lnz_err = (
                 _compute_evidence_and_weights(
-                    log_w, K_phot, chisq_min, n_slice, atlas_cfg.physical_fraction
+                    log_w, K_tot, chisq_min, n_slice, atlas_cfg.physical_fraction
                 )
             )
             valid_idx = valid_idx[fin_mask]
 
     derived_samples: dict[str, NDArray[np.float64]] | None = None
+    samples_chisq_lines: NDArray[np.float64] | None = None
+    samples_chisq_tot: NDArray[np.float64] | None = None
 
     if weight_sum > 0.0:
         p = unnorm_weights / weight_sum
@@ -1211,20 +1561,40 @@ def fit_single(
             if sampled_idxs:
                 samples_params[:, sampled_idxs] = param2d[:, chosen_idx].T
 
-            a_c_c = np.clip(a_star_c, a_lo, a_hi)
-            samples_chisq = np.maximum(
-                chisq_eff[chosen_idx]
-                + denom_c
-                * ((chosen_scaling - a_star_c) ** 2 - (a_c_c - a_star_c) ** 2),
-                0.0,
-            )
+            if has_active_lines:
+                samples_chisq = _sample_scaled_chisq(
+                    atlas_slice[chosen_idx], obs_flux, obs_inv_var, chosen_scaling
+                )
+                samples_chisq_lines = _sample_scaled_chisq(
+                    line_models[chosen_idx],
+                    line_obs_flux,
+                    inv_sigma_sq_lines,
+                    chosen_scaling,
+                )
+            else:
+                a_c_c = np.clip(a_star_c, a_lo, a_hi)
+                samples_chisq = np.maximum(
+                    chisq_eff[chosen_idx]
+                    + denom_c
+                    * ((chosen_scaling - a_star_c) ** 2 - (a_c_c - a_star_c) ** 2),
+                    0.0,
+                )
         else:
             chosen_scaling = None
             log_scaling = None
             samples_params = param2d[:, chosen_idx].T.copy()
-            samples_chisq = chisq_eff[chosen_idx]
+            samples_chisq = chisq_phot_all[chosen_idx]
+            if has_active_lines:
+                samples_chisq_lines = chisq_lines_all[chosen_idx]
 
-        samples_lnlike = K_phot - 0.5 * samples_chisq
+        if use_lines:
+            if samples_chisq_lines is None:
+                samples_chisq_lines = np.zeros(n_posterior, dtype=np.float64)
+            samples_chisq_tot = samples_chisq + samples_chisq_lines
+
+        samples_lnlike = K_tot - 0.5 * (
+            samples_chisq_tot if use_lines else samples_chisq
+        )
 
         if return_derived and derived_slice is not None:
             # Uniform SFH scaling shifts stellar/formed mass by +log10(S) and
@@ -1242,6 +1612,9 @@ def fit_single(
         samples_params = np.zeros((n_posterior, n_params), dtype=float)
         samples_lnlike = np.zeros(n_posterior, dtype=float)
         samples_chisq = np.full(n_posterior, np.nan, dtype=float)
+        if use_lines:
+            samples_chisq_lines = np.full(n_posterior, np.nan, dtype=float)
+            samples_chisq_tot = np.full(n_posterior, np.nan, dtype=float)
         if return_derived and derived_slice is not None:
             derived_samples = {
                 name: np.full(n_posterior, np.nan, dtype=float)
@@ -1260,6 +1633,9 @@ def fit_single(
         ),
         "conf_int": np.percentile(samples_params, (16, 84), axis=0),
     }
+    if use_lines:
+        results["chisq_lines"] = samples_chisq_lines
+        results["chisq_tot"] = samples_chisq_tot
 
     if return_derived:
         return results, derived_samples
@@ -1435,6 +1811,8 @@ def fit_object(
     band_indices: Sequence[int] | None = None,
     make_plots: bool = False,
     analysis_function: Callable | None = None,
+    load_line_fluxes: Callable | None = None,
+    line_atlas: NDArray[np.floating] | None = None,
 ) -> dict:
     """
     Fit a single object from the catalogue.
@@ -1524,6 +1902,13 @@ def fit_object(
     analysis_function : callable, optional
         Optional function invoked on the completed `bagpipes.fit` object
         before plotting. By default ``None``.
+    load_line_fluxes : callable, optional
+        Optional function taking ``ID`` and returning
+        ``(line_labels, line_fluxes)`` in Cloudy format and erg/s/cm^2. By
+        default ``None``.
+    line_atlas : ndarray of float, shape (n_samples, n_atlas_lines), optional
+        Precomputed emission-line flux grid passed to `fit_single`. By
+        default ``None``.
 
     Returns
     -------
@@ -1545,6 +1930,11 @@ def fit_object(
         out_units=atlas_phot_units,
     )
 
+    line_labels = None
+    line_fluxes = None
+    if load_line_fluxes is not None:
+        line_labels, line_fluxes = load_line_fluxes(str(ID))
+
     posterior_path = posterior_parent_path / f"{ID}.h5"
     precomputed_derived: dict[str, NDArray[np.float64]] | None = None
 
@@ -1565,6 +1955,9 @@ def fit_object(
             derived_atlas=derived_atlas,
             return_derived=True,
             band_indices=band_indices,
+            line_atlas=line_atlas,
+            line_labels=line_labels,
+            line_fluxes=line_fluxes,
         )
 
         if fit_instructions_str is None:
@@ -1586,6 +1979,10 @@ def fit_object(
             }
             if "chisq_phot" in file:
                 results["chisq_phot"] = file["chisq_phot"][()]
+            if "chisq_lines" in file:
+                results["chisq_lines"] = file["chisq_lines"][()]
+            if "chisq_tot" in file:
+                results["chisq_tot"] = file["chisq_tot"][()]
 
     if make_plots or analysis_function is not None:
         _run_post_fit_hooks(
@@ -1651,7 +2048,27 @@ def fit_object(
     row_data["n_eff"] = float(results.get("n_eff", np.nan))
 
     if full_catalogue and photometry_exists:
-        row_data["chisq_phot"] = np.min(samples["chisq_phot"])
+        if load_line_fluxes is not None:
+            if "chisq_lines" not in results:
+                raise ValueError(
+                    f"Existing posterior {posterior_path} does not contain "
+                    "`chisq_lines`; re-fit with `overwrite=True` when using "
+                    "`load_line_fluxes`."
+                )
+            chisq_phot_arr = samples["chisq_phot"]
+            chisq_lines_arr = results["chisq_lines"]
+            chisq_tot_arr = results.get("chisq_tot", chisq_phot_arr + chisq_lines_arr)
+            min_idx = int(np.argmin(chisq_tot_arr))
+            row_data["chisq_tot"] = chisq_tot_arr[min_idx]
+            row_data["chisq_lines"] = chisq_lines_arr[min_idx]
+            row_data["n_lines"] = (
+                int(np.sum(np.asarray(line_fluxes)[:, 0] != 0.0))
+                if line_fluxes is not None and len(line_fluxes) > 0
+                else 0
+            )
+            row_data["chisq_phot"] = chisq_phot_arr[min_idx]
+        else:
+            row_data["chisq_phot"] = np.min(samples["chisq_phot"])
         row_data["n_bands"] = int(np.sum(galaxy.photometry[:, 1] != 0.0))
 
     return row_data
@@ -1723,6 +2140,7 @@ def _fit_object_task(task: tuple) -> dict:
         band_indices=band_indices,
         make_plots=cfg.get("make_plots", False),
         analysis_function=cfg.get("analysis_function"),
+        load_line_fluxes=cfg.get("load_line_fluxes"),
     )
 
 
@@ -1796,9 +2214,11 @@ class AtlasFitter:
         self.shm_model_atlas = None
         self.shm_param_samples = None
         self.shm_derived_atlas = None
+        self.shm_line_atlas = None
         self.shared_model_atlas: NDArray[np.floating] | None = None
         self.shared_param_samples: NDArray[np.float64] | None = None
         self.shared_derived_atlas: NDArray[np.float64] | None = None
+        self.shared_line_atlas: NDArray[np.floating] | None = None
         self._local_spec_gen: BagpipesSpecGenerator | None = None
 
         self.run = "."
@@ -1808,6 +2228,8 @@ class AtlasFitter:
         self.atlas_phot_units: str = "ergscma"
         self.atlas_filt_list: tuple[str, ...] | None = None
         self._atlas_filt_lookup: dict[str, int] | None = None
+        self.atlas_line_list: tuple[str, ...] | None = None
+        self.load_line_fluxes: Callable | None = None
         self.physical_fraction: float = 1.0
         self._atlas_cfg: _AtlasConfig | None = None
 
@@ -1938,6 +2360,17 @@ class AtlasFitter:
             shm_derived_view[:] = derived_atlas
             self.shared_derived_atlas = shm_derived_view
 
+        if self.shared_line_atlas is not None:
+            line_atlas = self.shared_line_atlas
+            self.shm_line_atlas = self.smm.SharedMemory(size=line_atlas.nbytes)
+            shm_line_view = np.ndarray(
+                line_atlas.shape,
+                dtype=line_atlas.dtype,
+                buffer=self.shm_line_atlas.buf,
+            )
+            shm_line_view[:] = line_atlas
+            self.shared_line_atlas = shm_line_view
+
     def initialise_process_pool(
         self,
         cpu_count: int,
@@ -1967,6 +2400,17 @@ class AtlasFitter:
             if self.shared_derived_atlas is not None
             else None
         )
+        line_name = (
+            self.shm_line_atlas.name if self.shm_line_atlas is not None else None
+        )
+        line_shape = (
+            self.shared_line_atlas.shape if self.shared_line_atlas is not None else None
+        )
+        line_dtype = (
+            self.shared_line_atlas.dtype.str
+            if self.shared_line_atlas is not None
+            else "float64"
+        )
 
         params_name = (
             self.shm_param_samples.name if self.shm_param_samples is not None else None
@@ -1985,6 +2429,9 @@ class AtlasFitter:
                 self.fit_instructions,
                 self.model_kwargs,
                 worker_cfg,
+                line_name,
+                line_shape,
+                line_dtype,
             ),
         )
 
@@ -2108,16 +2555,45 @@ class AtlasFitter:
                     for j, var in enumerate(_SFH_DERIVED_VARS):
                         derived_atlas[:, j] = derived_grp[var][:]
 
-        if self._atlas_dtype is not None:
-            target_dtype = np.dtype(self._atlas_dtype)
-            if model_atlas.dtype != target_dtype:
-                model_atlas = np.ascontiguousarray(model_atlas, dtype=target_dtype)
-        elif model_atlas.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
-            model_atlas = np.ascontiguousarray(model_atlas, dtype=np.float64)
+            line_atlas: NDArray[np.floating] | None = None
+            atlas_line_list: tuple[str, ...] | None = None
+            if "line_atlas" in file or "line_list" in file.attrs:
+                if "line_atlas" not in file or "line_list" not in file.attrs:
+                    raise ValueError(
+                        "Atlas must contain both `line_atlas` dataset and "
+                        "`line_list` attribute."
+                    )
+                atlas_line_list = _parse_line_list_attr(file.attrs["line_list"])
+                if len(set(atlas_line_list)) != len(atlas_line_list):
+                    raise ValueError(
+                        "Atlas `line_list` contains duplicate line entries."
+                    )
+                line_atlas = np.ascontiguousarray(file["line_atlas"][:])
+                if line_atlas.ndim != 2:
+                    raise ValueError("Atlas `line_atlas` must be a 2D array.")
+                if line_atlas.shape[0] != n_valid:
+                    raise ValueError(
+                        f"Atlas `line_atlas` row count ({line_atlas.shape[0]}) does "
+                        f"not match `model_atlas` ({n_valid})."
+                    )
+                if line_atlas.shape[1] != len(atlas_line_list):
+                    raise ValueError(
+                        f"Atlas `line_atlas` column count ({line_atlas.shape[1]}) "
+                        f"does not match `line_list` length ({len(atlas_line_list)})."
+                    )
+
+        target_dtype = (
+            np.dtype(self._atlas_dtype) if self._atlas_dtype is not None else None
+        )
+        model_atlas = _coerce_atlas_dtype(model_atlas, target_dtype)
+        if line_atlas is not None:
+            line_atlas = _coerce_atlas_dtype(line_atlas, target_dtype)
 
         self.shared_model_atlas = model_atlas
         self.shared_param_samples = param_samples
         self.shared_derived_atlas = derived_atlas
+        self.shared_line_atlas = line_atlas
+        self.atlas_line_list = atlas_line_list
         self.n_samples = model_atlas.shape[0]
 
         raw_filt_list = self.model_kwargs.get("filt_list")
@@ -2161,6 +2637,7 @@ class AtlasFitter:
             scale_models=self._scale_models,
             physical_fraction=self.physical_fraction,
             atlas_phot_units=self.atlas_phot_units,
+            atlas_line_list=self.atlas_line_list,
         )
 
     def _resolve_single_filt_list(
@@ -2288,6 +2765,8 @@ class AtlasFitter:
         cols += ["input_redshift", "log_evidence", "log_evidence_err", "n_eff"]
 
         if self.full_catalogue and self.photometry_exists:
+            if self.load_line_fluxes is not None:
+                cols += ["chisq_tot", "chisq_lines", "n_lines"]
             cols += ["chisq_phot", "n_bands"]
 
         return cols
@@ -2312,6 +2791,7 @@ class AtlasFitter:
         parallel: int = 0,
         phot_units: str = "mujy",
         min_n_eff: float | None = 10.0,
+        load_line_fluxes: Callable | None = None,
     ):
         """
         Fit a catalogue of sources using the model grid.
@@ -2403,16 +2883,26 @@ class AtlasFitter:
             any fitted object has a finite Kish effective sample size
             ``n_eff < min_n_eff``. Pass ``None`` (or ``<= 0``) to disable
             the warning. By default ``10.0``.
+        load_line_fluxes : callable, optional
+            Optional function taking ``ID`` and returning
+            ``(line_labels, line_fluxes)`` where ``line_labels`` is a
+            sequence of Cloudy line names (or sequences of blended line
+            names) and ``line_fluxes`` has shape ``(len(line_labels), 2)``
+            with fluxes and uncertainties in erg/s/cm^2. Requires an atlas
+            containing ``line_atlas`` and ``line_list``. By default
+            ``None``.
 
         Raises
         ------
         TypeError
-            If ``analysis_function`` is provided and is not callable.
+            If ``analysis_function`` or ``load_line_fluxes`` is provided
+            and is not callable.
         ValueError
             If ``phot_units`` is not ``"ergscma"`` or ``"mujy"``, if
-            ``photometry_exists`` is ``False``, or if ``cat_filt_list``
-            is missing, malformed, contains duplicates, or references
-            filters absent from the atlas.
+            ``photometry_exists`` is ``False``, if ``load_line_fluxes`` is
+            provided without an atlas ``line_atlas``, or if
+            ``cat_filt_list`` is missing, malformed, contains duplicates,
+            or references filters absent from the atlas.
         """
         if phot_units not in _VALID_PHOT_UNITS:
             raise ValueError(
@@ -2423,6 +2913,15 @@ class AtlasFitter:
             raise ValueError("Photometric data is required for AtlasFitter.")
         if analysis_function is not None and not callable(analysis_function):
             raise TypeError("`analysis_function` must be callable or None.")
+        if load_line_fluxes is not None:
+            if not callable(load_line_fluxes):
+                raise TypeError("`load_line_fluxes` must be callable or None.")
+            if self.shared_line_atlas is None or self.atlas_line_list is None:
+                raise ValueError(
+                    "`load_line_fluxes` requires an atlas with `line_atlas` and "
+                    "`line_list` metadata."
+                )
+        self.load_line_fluxes = load_line_fluxes
 
         self.IDs = np.array(IDs).astype(str)
         self.load_data = load_data
@@ -2593,6 +3092,8 @@ class AtlasFitter:
                     band_indices=b_idx,
                     make_plots=self.make_plots,
                     analysis_function=self.analysis_function,
+                    load_line_fluxes=self.load_line_fluxes,
+                    line_atlas=self.shared_line_atlas,
                 )
                 for obj_id, fl, z_val, b_idx in tqdm(
                     zip(self.IDs, filt_iter, z_iter, band_idx_iter),
@@ -2624,6 +3125,7 @@ class AtlasFitter:
                 "phot_units": phot_units,
                 "make_plots": self.make_plots,
                 "analysis_function": self.analysis_function,
+                "load_line_fluxes": self.load_line_fluxes,
             }
 
             self.initialise_process_pool(n_proc, worker_cfg=worker_cfg)

@@ -9,6 +9,7 @@ clarity, and any use of this module should cite
 
 import atexit
 import multiprocessing
+from collections.abc import Sequence
 from copy import deepcopy
 from multiprocessing import cpu_count, shared_memory
 from multiprocessing.managers import SharedMemoryManager
@@ -29,7 +30,7 @@ from bagpipes_extended.sed import (
     _get_smm_context,
     _process_fit_instructions,
 )
-from bagpipes_extended.sed.specgen import BagpipesSpecGenerator
+from bagpipes_extended.sed.specgen import BagpipesSpecGenerator, _resolve_line_indices
 
 __all__ = ["AtlasGenerator"]
 
@@ -50,6 +51,28 @@ def _extract_sfh_derived(sfh, out_row: np.ndarray) -> None:
 
     for j, var in enumerate(_SFH_DERIVED_VARS):
         out_row[j] = getattr(sfh, var)
+
+
+def _extract_line_fluxes(
+    model_gal, line_indices: np.ndarray, out_row: np.ndarray
+) -> None:
+    """
+    Populate ``out_row`` with integrated line fluxes (NaN if invalid).
+
+    Parameters
+    ----------
+    model_gal : `ExtendedModelGalaxy`
+        Evaluated model galaxy instance.
+    line_indices : ndarray of intp, shape (n_lines,)
+        Indices into `bagpipes.config.line_names` / ``model_gal._em_lines``.
+    out_row : ndarray of float, shape (n_lines,)
+        Destination row buffer to populate in-place.
+    """
+    if model_gal.sfh.unphysical or model_gal._em_lines is None:
+        out_row[:] = np.nan
+        return
+
+    out_row[:] = model_gal._em_lines[line_indices]
 
 
 def _build_full_param_vector(
@@ -102,6 +125,9 @@ def init_worker(
     full_ndim: int | None = None,
     factored_mass_idx: int | None = None,
     factored_mass_ref: float | None = None,
+    shared_line_atlas_name: str | None = None,
+    shared_line_atlas_shape: tuple[int, ...] | None = None,
+    line_indices: np.ndarray | None = None,
 ):
     """
     Initialise global objects within an isolated worker process.
@@ -143,6 +169,14 @@ def init_worker(
         ``factored_mass_ref`` during atlas generation.
     factored_mass_ref : float | None, optional
         Reference ``log10`` mass used when ``factored_mass_idx`` is set.
+    shared_line_atlas_name : str | None, optional
+        Optional shared memory block name for precomputed emission-line
+        fluxes.
+    shared_line_atlas_shape : tuple of int | None, optional
+        Shape of the optional emission-line atlas array.
+    line_indices : ndarray of intp | None, optional
+        Indices into `bagpipes.config.line_names` corresponding to columns
+        of ``shared_line_atlas``.
     """
 
     global _threadpool_limiter
@@ -187,6 +221,21 @@ def init_worker(
     else:
         shm_derived_atlas = None
         shared_derived_atlas = None
+
+    global shm_line_atlas, shared_line_atlas, _line_indices
+    if shared_line_atlas_name is not None and shared_line_atlas_shape is not None:
+        shm_line_atlas = shared_memory.SharedMemory(
+            name=shared_line_atlas_name, create=False
+        )
+        atexit.register(shm_line_atlas.close)
+        shared_line_atlas = np.ndarray(
+            shared_line_atlas_shape, dtype=float, buffer=shm_line_atlas.buf
+        )
+        _line_indices = np.asarray(line_indices, dtype=np.intp)
+    else:
+        shm_line_atlas = None
+        shared_line_atlas = None
+        _line_indices = None
 
     global spec_generator
     spec_generator = BagpipesSpecGenerator(
@@ -237,11 +286,19 @@ def worker_process_batch(bounds: tuple[int, int]) -> int:
             _factored_mass_ref,
             _sample_idxs,
         )
-        spec_generator.sample_phot(full_vec, out=shared_model_atlas[idx])
+        spec_generator.sample_phot(
+            full_vec,
+            out=shared_model_atlas[idx],
+            compute_lines=shared_line_atlas is not None,
+        )
 
         if shared_derived_atlas is not None:
             _extract_sfh_derived(
                 spec_generator.model_gal.sfh, shared_derived_atlas[idx]
+            )
+        if shared_line_atlas is not None:
+            _extract_line_fluxes(
+                spec_generator.model_gal, _line_indices, shared_line_atlas[idx]
             )
 
     return stop - start
@@ -287,6 +344,11 @@ class AtlasGenerator:
     index_list : list | None, optional
         A list of ``dict`` containing definitions for spectral indices,
         by default ``None``.
+    line_list : sequence of str, optional
+        Optional sequence of unique Cloudy emission-line names (from
+        `bagpipes.config.line_names`) whose integrated fluxes are stored in
+        ``line_atlas``. Requires ``"nebular"`` in ``fit_instructions``.
+        By default ``None``.
 
     Attributes
     ----------
@@ -316,6 +378,10 @@ class AtlasGenerator:
     derived_atlas : ArrayLike | None
         Optional 2D array of shape ``(N, len(_SFH_DERIVED_VARS))``
         populated when ``gen_samples(..., store_derived=True)`` is called.
+    line_atlas : ArrayLike | None
+        Optional 2D array of shape ``(N, len(line_list))`` holding
+        integrated emission-line fluxes in erg/s/cm^2 when ``line_list``
+        is provided.
 
     Warnings
     --------
@@ -338,6 +404,7 @@ class AtlasGenerator:
         spec_units: str = "ergscma",
         phot_units: str = "ergscma",
         index_list: str | None = None,
+        line_list: Sequence[str] | None = None,
     ):
         if phot_units not in _VALID_PHOT_UNITS:
             raise ValueError(
@@ -350,9 +417,32 @@ class AtlasGenerator:
         self.shm_init_params = None
         self.shm_model_atlas = None
         self.shm_derived_atlas = None
+        self.shm_line_atlas = None
 
         self.fit_instructions = deepcopy(fit_instructions)
         self.model_components = deepcopy(fit_instructions)
+
+        if line_list is not None:
+            if isinstance(line_list, (str, bytes)):
+                raise ValueError(
+                    "`line_list` must be a sequence of Cloudy line names, "
+                    f"not a single {type(line_list).__name__}."
+                )
+            raw_lines = [str(name) for name in line_list]
+            if not raw_lines:
+                raise ValueError("`line_list` must not be empty.")
+            if "nebular" not in self.fit_instructions:
+                raise ValueError(
+                    "`line_list` requires a 'nebular' component in `fit_instructions`."
+                )
+            indices = _resolve_line_indices(raw_lines)
+            if len(indices) != len(raw_lines):
+                raise ValueError("`line_list` must not contain duplicate line names.")
+            self.line_list: tuple[str, ...] | None = tuple(raw_lines)
+            self._line_indices: np.ndarray | None = np.asarray(indices, dtype=np.intp)
+        else:
+            self.line_list = None
+            self._line_indices = None
 
         self._process_fit_instructions()
 
@@ -399,6 +489,7 @@ class AtlasGenerator:
         self.param_vectors = None
         self.model_atlas = None
         self.derived_atlas = None
+        self.line_atlas = None
 
     def __enter__(self) -> Self:
         """
@@ -475,6 +566,10 @@ class AtlasGenerator:
         derived_shape = (
             self.derived_atlas.shape if self.derived_atlas is not None else None
         )
+        line_name = (
+            self.shm_line_atlas.name if self.shm_line_atlas is not None else None
+        )
+        line_shape = self.line_atlas.shape if self.line_atlas is not None else None
 
         params_name = (
             self.shm_init_params.name if self.shm_init_params is not None else None
@@ -495,6 +590,9 @@ class AtlasGenerator:
                 self.ndim,
                 self._factored_mass_idx,
                 self._factored_mass_ref,
+                line_name,
+                line_shape,
+                self._line_indices,
             ),
         )
 
@@ -517,11 +615,13 @@ class AtlasGenerator:
             "attribute using `self.initialise_process_pool(cpu_count)` instead."
         )
 
-    def _check_memory(self, n_samples: int, n_output: int, n_derived: int = 0) -> None:
+    def _check_memory(
+        self, n_samples: int, n_output: int, n_derived: int = 0, n_lines: int = 0
+    ) -> None:
         """
         Check that there is sufficient free RAM available.
 
-        This should be done beforea any array allocation.
+        This should be done before any array allocation.
 
         Parameters
         ----------
@@ -530,8 +630,10 @@ class AtlasGenerator:
         n_output : int
             The number of output variables, e.g. the number of photometric
             bands and a flag to indicate an unphysical SFH.
-        n_derived : int
+        n_derived : int, optional
             The number of derived parameters to store, by default ``0``.
+        n_lines : int, optional
+            The number of emission lines to store, by default ``0``.
 
         Raises
         ------
@@ -540,7 +642,9 @@ class AtlasGenerator:
             available.
         """
         itemsize = np.dtype(float).itemsize
-        total_req = n_samples * (self.sampled_ndim + n_output + n_derived) * itemsize
+        total_req = (
+            n_samples * (self.sampled_ndim + n_output + n_derived + n_lines) * itemsize
+        )
         total_avail = psutil.virtual_memory().available
 
         if total_req > total_avail:
@@ -631,7 +735,8 @@ class AtlasGenerator:
             available.
         """
         n_derived = len(_SFH_DERIVED_VARS) if store_derived else 0
-        self._check_memory(n_samples, n_output, n_derived)
+        n_lines = len(self.line_list) if self.line_list is not None else 0
+        self._check_memory(n_samples, n_output, n_derived, n_lines)
 
         if self.smm is None:
             self.smm = SharedMemoryManager(ctx=_get_smm_context())
@@ -670,6 +775,17 @@ class AtlasGenerator:
         else:
             self.shm_derived_atlas = None
             self.derived_atlas = None
+
+        if n_lines > 0:
+            self.shm_line_atlas = self.smm.SharedMemory(
+                size=n_samples * n_lines * itemsize
+            )
+            self.line_atlas = np.ndarray(
+                (n_samples, n_lines), dtype=float, buffer=self.shm_line_atlas.buf
+            )
+        else:
+            self.shm_line_atlas = None
+            self.line_atlas = None
 
     def _process_fit_instructions(self) -> None:
         """
@@ -767,13 +883,17 @@ class AtlasGenerator:
         # Path for single-core runs (no Pool or SharedMemoryManager)
         if self.n_proc == 1:
             n_derived = len(_SFH_DERIVED_VARS) if store_derived else 0
-            self._check_memory(n_samples, n_output, n_derived)
+            n_lines = len(self.line_list) if self.line_list is not None else 0
+            self._check_memory(n_samples, n_output, n_derived, n_lines)
 
             self.param_vectors = np.empty((n_samples, self.sampled_ndim), dtype=float)
             self._fill_unit_cube(self.param_vectors, sampling=sampling)
             self.model_atlas = np.empty((n_samples, n_output), dtype=float)
             self.derived_atlas = (
                 np.empty((n_samples, n_derived), dtype=float) if store_derived else None
+            )
+            self.line_atlas = (
+                np.empty((n_samples, n_lines), dtype=float) if n_lines > 0 else None
             )
 
             local_spec_gen = BagpipesSpecGenerator(
@@ -794,10 +914,18 @@ class AtlasGenerator:
                             self._factored_mass_ref,
                             self._sample_idxs,
                         )
-                        self.model_atlas[idx] = local_spec_gen.sample_phot(full_vec)
+                        self.model_atlas[idx] = local_spec_gen.sample_phot(
+                            full_vec, compute_lines=self.line_atlas is not None
+                        )
                         if self.derived_atlas is not None:
                             _extract_sfh_derived(
                                 local_spec_gen.model_gal.sfh, self.derived_atlas[idx]
+                            )
+                        if self.line_atlas is not None:
+                            _extract_line_fluxes(
+                                local_spec_gen.model_gal,
+                                self._line_indices,
+                                self.line_atlas[idx],
                             )
                     pbar.update(stop - start)
             return
@@ -852,6 +980,8 @@ class AtlasGenerator:
         valid_mask = (self.model_atlas[:, -1] != 1.0) & np.all(
             np.isfinite(self.model_atlas), axis=-1
         )
+        if self.line_atlas is not None:
+            valid_mask &= np.all(np.isfinite(self.line_atlas), axis=-1)
         valid_idx = np.flatnonzero(valid_mask)
 
         if "redshift" in self.sampled_params:
@@ -861,6 +991,12 @@ class AtlasGenerator:
         atlas_out = np.ascontiguousarray(self.model_atlas[valid_idx, :-1])
         if atlas_dtype is not None:
             atlas_out = atlas_out.astype(atlas_dtype, copy=False)
+
+        line_atlas_out = None
+        if self.line_atlas is not None:
+            line_atlas_out = np.ascontiguousarray(self.line_atlas[valid_idx])
+            if atlas_dtype is not None:
+                line_atlas_out = line_atlas_out.astype(atlas_dtype, copy=False)
 
         n_generated = int(self.model_atlas.shape[0])
         n_physical = int(valid_idx.size)
@@ -896,3 +1032,7 @@ class AtlasGenerator:
                     derived_grp.create_dataset(
                         var, data=self.derived_atlas[valid_idx, j]
                     )
+
+            if line_atlas_out is not None and self.line_list is not None:
+                file.attrs["line_list"] = str(list(self.line_list))
+                file.create_dataset("line_atlas", data=line_atlas_out)

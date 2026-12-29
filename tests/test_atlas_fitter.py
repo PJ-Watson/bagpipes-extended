@@ -2845,3 +2845,566 @@ class TestMakePlotsAndAnalysisHooks:
             af_mod._fit_object_task(("w1", None, 1.0, None))
             assert mock_fit_obj.call_args.kwargs["make_plots"] is True
             assert mock_fit_obj.call_args.kwargs["analysis_function"] is sentinel_cb
+
+
+class TestEmissionLineFitting:
+    """
+    Tests for joint photometry and emission-line fitting in `AtlasFitter`.
+
+    Covers HDF5 line-atlas validation, `inspect_atlas` metadata, exact
+    unblended and blended joint likelihoods (scaled and unscaled,
+    ``float32`` and ``float64``), catalogue integration with
+    ``full_catalogue=True``, ``.h5`` resume, and empty per-object line
+    lists.
+    """
+
+    _HA = "H  1  6562.80A"
+    _OIII = "O  3  5006.84A"
+    _HB = "H  1  4861.32A"
+
+    @staticmethod
+    def _write_line_atlas(
+        path: Path,
+        fi: dict[str, Any],
+        filt_list: list[str],
+        model_atlas: NDArray[np.floating],
+        line_atlas: NDArray[np.floating],
+        line_list: list[str],
+        param_dict: dict[str, NDArray[np.floating]],
+        derived_dict: dict[str, NDArray[np.floating]],
+        massformed_factored: bool = False,
+        massformed_ref: float | None = None,
+        massformed_param: str | None = None,
+    ) -> None:
+        """
+        Write a minimal HDF5 atlas containing ``line_atlas`` and ``line_list``.
+
+        Parameters
+        ----------
+        path : pathlib.Path
+            Destination path for the HDF5 atlas file.
+        fi : dict
+            Model fit instructions dictionary.
+        filt_list : list of str
+            Filter curve paths stored in ``model_kwargs``.
+        model_atlas : ndarray of float, shape (n_samples, n_bands)
+            Model photometry array.
+        line_atlas : ndarray of float, shape (n_samples, n_lines)
+            Model emission-line flux array in erg/s/cm^2.
+        line_list : list of str
+            Ordered Cloudy emission-line names matching ``line_atlas``.
+        param_dict : dict of {str: ndarray of float}
+            Sampled parameter datasets.
+        derived_dict : dict of {str: ndarray of float}
+            Derived SFH datasets.
+        massformed_factored : bool, optional
+            Whether ``massformed`` was factored out. By default ``False``.
+        massformed_ref : float, optional
+            Reference ``log10`` mass when factored. By default ``None``.
+        massformed_param : str, optional
+            Factored ``massformed`` parameter name. By default ``None``.
+        """
+        import h5py
+
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            path,
+            fi,
+            filt_list,
+            model_atlas,
+            param_dict,
+            derived_dict,
+            phot_units="ergscma",
+            massformed_factored=massformed_factored,
+            massformed_ref=massformed_ref,
+            massformed_param=massformed_param,
+        )
+        with h5py.File(path, "a") as h5f:
+            h5f.attrs["line_list"] = str(line_list)
+            h5f.create_dataset("line_atlas", data=line_atlas)
+
+    def test_load_and_inspect_line_atlas_metadata_and_validation(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify ``_load_atlas`` validation and `inspect_atlas` line metadata.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        import h5py
+
+        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+        from bagpipes_extended.sed.atlas_fitter import inspect_atlas
+
+        filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
+        fi = {
+            "redshift": 0.5,
+            "exponential": {"massformed": 9.5, "age": (0.1, 2.0)},
+            "nebular": {"logU": -2.5},
+        }
+        model_atlas = np.array([[1e-18, 2e-18], [2e-18, 1e-18]], dtype=np.float64)
+        line_atlas = np.array(
+            [[1e-16, 2e-16, 0.5e-16], [2e-16, 1e-16, 1.0e-16]], dtype=np.float32
+        )
+        line_list = [self._HA, self._OIII, self._HB]
+        params = {"exponential:age": np.array([0.5, 1.5], dtype=np.float64)}
+        derived = {
+            var: np.array([9.0, 9.2], dtype=np.float64) for var in _SFH_DERIVED_VARS
+        }
+
+        valid_path = tmp_path / "atlas_lines_ok.h5"
+        self._write_line_atlas(
+            valid_path,
+            fi,
+            filt_list,
+            model_atlas,
+            line_atlas,
+            line_list,
+            params,
+            derived,
+        )
+        info = inspect_atlas(valid_path)
+        assert info["has_lines"] is True
+        assert info["line_list"] == tuple(line_list)
+        assert info["n_lines"] == 3
+
+        with AtlasFitter(
+            fi, valid_path, tmp_path / "out_ok_f32", atlas_dtype=None
+        ) as f_nat:
+            assert f_nat.atlas_line_list == tuple(line_list)
+            assert f_nat.shared_line_atlas.dtype == np.float32
+
+        # Missing line_list attribute
+        bad_missing_attr = tmp_path / "atlas_lines_missing_attr.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            bad_missing_attr, fi, filt_list, model_atlas, params, derived
+        )
+        with h5py.File(bad_missing_attr, "a") as h5f:
+            h5f.create_dataset("line_atlas", data=line_atlas)
+        with pytest.raises(ValueError, match="both `line_atlas` dataset"):
+            AtlasFitter(fi, bad_missing_attr, tmp_path / "out_b1")
+
+        # Duplicate entries in line_list
+        bad_dup = tmp_path / "atlas_lines_dup.h5"
+        self._write_line_atlas(
+            bad_dup,
+            fi,
+            filt_list,
+            model_atlas,
+            line_atlas,
+            [self._HA, self._HA, self._HB],
+            params,
+            derived,
+        )
+        with pytest.raises(ValueError, match="duplicate"):
+            AtlasFitter(fi, bad_dup, tmp_path / "out_b2")
+
+        # Row-count mismatch
+        bad_rows = tmp_path / "atlas_lines_rows.h5"
+        self._write_line_atlas(
+            bad_rows,
+            fi,
+            filt_list,
+            model_atlas,
+            line_atlas[:1],
+            line_list,
+            params,
+            derived,
+        )
+        with pytest.raises(ValueError, match="row count"):
+            AtlasFitter(fi, bad_rows, tmp_path / "out_b3")
+
+        # Column-count mismatch
+        bad_cols = tmp_path / "atlas_lines_cols.h5"
+        self._write_line_atlas(
+            bad_cols,
+            fi,
+            filt_list,
+            model_atlas,
+            line_atlas[:, :2],
+            line_list,
+            params,
+            derived,
+        )
+        with pytest.raises(ValueError, match="column count"):
+            AtlasFitter(fi, bad_cols, tmp_path / "out_b4")
+
+    def test_fit_single_joint_unblended_and_blended_scaled_and_unscaled(self) -> None:
+        """
+        Verify exact joint photometry + line-flux likelihoods and scaling.
+
+        Compares `fit_single` against direct NumPy calculations for both
+        ``scale_models=False`` and ``scale_models=True`` (including
+        ``float32`` atlases and blended line doublets).
+        """
+        from bagpipes_extended.sed.atlas_fitter import _FastPhotGalaxy
+
+        phot_atlas = np.array(
+            [[1.0e-18, 2.0e-18], [1.5e-18, 1.0e-18], [0.8e-18, 1.8e-18]],
+            dtype=np.float64,
+        )
+        line_atlas = np.array(
+            [
+                [1.0e-16, 2.0e-16, 0.5e-16],
+                [3.0e-16, 0.2e-16, 0.1e-16],
+                [0.5e-16, 1.0e-16, 1.5e-16],
+            ],
+            dtype=np.float64,
+        )
+        param_samples = np.array([[0.3, 0.9, 1.5]], dtype=np.float64)
+        line_list = (self._HA, self._OIII, self._HB)
+
+        # Blend [OIII] + Hbeta as second observed line
+        line_labels = [self._HA, [self._OIII, self._HB]]
+        true_scale = 2.5
+        obs_phot = np.array(
+            [
+                [4500.0, phot_atlas[1, 0] * true_scale, 2.0e-19],
+                [6500.0, phot_atlas[1, 1] * true_scale, 2.0e-19],
+            ]
+        )
+        obs_lines = np.array(
+            [
+                [line_atlas[1, 0] * true_scale, 1.0e-17],
+                [(line_atlas[1, 1] + line_atlas[1, 2]) * true_scale, 1.0e-17],
+            ]
+        )
+        gal = _FastPhotGalaxy("j", obs_phot, out_units="ergscma")
+
+        # Unscaled exact evidence and chi-squared check
+        cfg_unscaled = _AtlasConfig(
+            params=("exponential:age",),
+            sampled_params=("exponential:age",),
+            scale_models=False,
+            atlas_line_list=line_list,
+        )
+        res_u = fit_single(
+            gal,
+            atlas_cfg=cfg_unscaled,
+            n_posterior=30,
+            rng_seed=7,
+            model_atlas=phot_atlas,
+            param_samples=param_samples,
+            line_atlas=line_atlas,
+            line_labels=line_labels,
+            line_fluxes=obs_lines,
+        )
+        blended_models = np.column_stack(
+            [line_atlas[:, 0], line_atlas[:, 1] + line_atlas[:, 2]]
+        )
+        c_phot = np.sum(((phot_atlas - obs_phot[:, 1]) / obs_phot[:, 2]) ** 2, axis=1)
+        c_line = np.sum(
+            ((blended_models - obs_lines[:, 0]) / obs_lines[:, 1]) ** 2, axis=1
+        )
+        c_tot = c_phot + c_line
+        k_tot = -0.5 * (
+            np.sum(np.log(2.0 * np.pi * obs_phot[:, 2] ** 2))
+            + np.sum(np.log(2.0 * np.pi * obs_lines[:, 1] ** 2))
+        )
+        c_min = float(np.min(c_tot))
+        w = np.exp(-0.5 * (c_tot - c_min))
+        expected_lnz = k_tot - 0.5 * c_min + np.log(np.sum(w) / 3.0)
+        np.testing.assert_allclose(res_u["lnz"], expected_lnz, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            res_u["chisq_tot"], res_u["chisq_phot"] + res_u["chisq_lines"], rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            res_u["lnlike"], k_tot - 0.5 * res_u["chisq_tot"], rtol=1e-12
+        )
+
+        # Scaled mode: float32 matches float64 and selects true model + scaling
+        cfg_scaled = _AtlasConfig(
+            params=("exponential:massformed", "exponential:age"),
+            sampled_params=("exponential:age",),
+            massformed_idx=0,
+            massformed_ref=9.0,
+            massformed_limits=(7.0, 12.0),
+            scale_models=True,
+            atlas_line_list=line_list,
+        )
+        res_s64 = fit_single(
+            gal,
+            atlas_cfg=cfg_scaled,
+            n_posterior=40,
+            rng_seed=19,
+            model_atlas=phot_atlas,
+            param_samples=param_samples,
+            line_atlas=line_atlas,
+            line_labels=line_labels,
+            line_fluxes=obs_lines,
+        )
+        res_s32 = fit_single(
+            gal,
+            atlas_cfg=cfg_scaled,
+            n_posterior=40,
+            rng_seed=19,
+            model_atlas=phot_atlas.astype(np.float32),
+            param_samples=param_samples,
+            line_atlas=line_atlas.astype(np.float32),
+            line_labels=line_labels,
+            line_fluxes=obs_lines,
+        )
+        np.testing.assert_allclose(
+            res_s32["samples2d"], res_s64["samples2d"], rtol=1e-5
+        )
+        np.testing.assert_allclose(
+            res_s32["chisq_tot"], res_s64["chisq_tot"], rtol=1e-4, atol=1e-4
+        )
+        assert np.all(res_s64["samples2d"][:, 1] == 0.9)
+        np.testing.assert_allclose(
+            np.median(res_s64["samples2d"][:, 0]),
+            9.0 + np.log10(true_scale),
+            atol=0.05,
+        )
+        assert np.all(res_s64["chisq_tot"] < 15.0)
+
+        # Validation errors on mismatched line labels/fluxes
+        with pytest.raises(ValueError, match="not present in the atlas"):
+            fit_single(
+                gal,
+                atlas_cfg=cfg_unscaled,
+                model_atlas=phot_atlas,
+                param_samples=param_samples,
+                line_atlas=line_atlas,
+                line_labels=["UNKNOWN_LINE"],
+                line_fluxes=np.array([[1e-16, 1e-17]]),
+            )
+        with pytest.raises(ValueError, match="Both `line_labels` and `line_fluxes`"):
+            fit_single(
+                gal,
+                atlas_cfg=cfg_unscaled,
+                model_atlas=phot_atlas,
+                param_samples=param_samples,
+                line_atlas=line_atlas,
+                line_labels=[self._HA],
+            )
+        with pytest.raises(ValueError, match="shape"):
+            fit_single(
+                gal,
+                atlas_cfg=cfg_unscaled,
+                model_atlas=phot_atlas,
+                param_samples=param_samples,
+                line_atlas=line_atlas,
+                line_labels=[self._HA],
+                line_fluxes=np.array([[1e-16, 1e-17], [2e-16, 1e-17]]),
+            )
+
+    def test_fit_catalogue_load_line_fluxes_full_cat_resume_and_empty(
+        self, tmp_path: Path
+    ) -> None:
+        """
+        Verify ``fit_catalogue(load_line_fluxes=...)`` end-to-end behaviour.
+
+        Checks validation errors, ``full_catalogue=True`` columns
+        (``chisq_tot``, ``chisq_lines``, ``n_lines``, ``chisq_phot``),
+        ``.h5`` resume consistency, and empty per-object line lists.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        import h5py
+        from astropy.table import Table
+
+        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+
+        filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
+        fi = {
+            "redshift": 0.5,
+            "exponential": {
+                "age": (0.2, 2.0),
+                "tau": 0.5,
+                "metallicity": 0.5,
+                "massformed": 9.5,
+            },
+            "nebular": {"logU": -2.5},
+            "dust": {"type": "Calzetti", "Av": 0.2},
+        }
+        phot_atlas = np.array([[1e-18, 2e-18], [2e-18, 1e-18]], dtype=np.float64)
+        line_atlas = np.array([[1e-16, 2e-16], [5e-16, 0.5e-16]], dtype=np.float64)
+        line_list = [self._HA, self._OIII]
+        params = {"exponential:age": np.array([0.5, 1.5], dtype=np.float64)}
+        derived = {
+            var: np.array([9.0, 9.2], dtype=np.float64) for var in _SFH_DERIVED_VARS
+        }
+
+        atlas_path = tmp_path / "atlas_cat_lines.h5"
+        self._write_line_atlas(
+            atlas_path,
+            fi,
+            filt_list,
+            phot_atlas,
+            line_atlas,
+            line_list,
+            params,
+            derived,
+        )
+        no_lines_path = tmp_path / "atlas_cat_nolines.h5"
+        TestAtlasFitterEdgeCases._write_atlas_with_derived(
+            no_lines_path, fi, filt_list, phot_atlas, params, derived
+        )
+
+        obs_phot = np.array([[1e-18, 1e-19], [2e-18, 1e-19]], dtype=np.float64)
+
+        def _load_lines(obj_id: str) -> tuple[list, NDArray[np.float64]]:
+            if obj_id == "empty":
+                return [], np.empty((0, 2), dtype=np.float64)
+            return [self._HA, self._OIII], np.array(
+                [[1e-16, 1e-17], [2e-16, 1e-17]], dtype=np.float64
+            )
+
+        out_path = tmp_path / "out_cat_lines"
+        with AtlasFitter(
+            fi, no_lines_path, tmp_path / "out_nolines", seed=5, overwrite=True
+        ) as f_nl:
+            with pytest.raises(ValueError, match="requires an atlas with `line_atlas`"):
+                f_nl.fit_catalogue(
+                    IDs=["g1"],
+                    load_data=lambda _: obs_phot,
+                    cat_filt_list=filt_list,
+                    load_line_fluxes=_load_lines,
+                    phot_units="ergscma",
+                )
+
+        with AtlasFitter(fi, atlas_path, out_path, seed=5, overwrite=True) as fitter:
+            with pytest.raises(TypeError, match="must be callable or None"):
+                fitter.fit_catalogue(
+                    IDs=["g1"],
+                    load_data=lambda _: obs_phot,
+                    cat_filt_list=filt_list,
+                    load_line_fluxes="bad",
+                    phot_units="ergscma",
+                )
+
+            fitter.fit_catalogue(
+                IDs=["g1", "empty"],
+                load_data=lambda _: obs_phot,
+                cat_filt_list=filt_list,
+                run="lines_full",
+                n_posterior=15,
+                full_catalogue=True,
+                load_line_fluxes=_load_lines,
+                phot_units="ergscma",
+            )
+
+        cat_path = out_path / "pipes" / "cats" / "lines_full.fits"
+        cat = Table.read(cat_path)
+        for col in ("chisq_tot", "chisq_lines", "n_lines", "chisq_phot", "n_bands"):
+            assert col in cat.colnames
+        rows = {str(r["#ID"]): r for r in cat}
+        assert int(rows["g1"]["n_lines"]) == 2
+        assert int(rows["empty"]["n_lines"]) == 0
+        np.testing.assert_allclose(rows["empty"]["chisq_lines"], 0.0, atol=1e-12)
+        np.testing.assert_allclose(
+            rows["g1"]["chisq_tot"],
+            rows["g1"]["chisq_phot"] + rows["g1"]["chisq_lines"],
+            rtol=1e-12,
+        )
+
+        with h5py.File(
+            out_path / "pipes" / "posterior" / "lines_full" / "g1.h5", "r"
+        ) as h5f:
+            assert "chisq_lines" in h5f
+            assert "chisq_tot" in h5f
+
+        # Resume from existing .h5 without overwriting posteriors
+        cat_path.unlink()
+        with AtlasFitter(fi, atlas_path, out_path, seed=5, overwrite=False) as fitter2:
+            fitter2.fit_catalogue(
+                IDs=["g1", "empty"],
+                load_data=lambda _: obs_phot,
+                cat_filt_list=filt_list,
+                run="lines_full",
+                n_posterior=15,
+                full_catalogue=True,
+                load_line_fluxes=_load_lines,
+                phot_units="ergscma",
+            )
+        cat_resumed = Table.read(cat_path)
+        rows_r = {str(r["#ID"]): r for r in cat_resumed}
+        np.testing.assert_allclose(
+            rows_r["g1"]["chisq_tot"], rows["g1"]["chisq_tot"], rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            rows_r["g1"]["chisq_lines"], rows["g1"]["chisq_lines"], rtol=1e-12
+        )
+
+    def test_resume_without_chisq_lines_raises(self, tmp_path: Path) -> None:
+        """
+        Test resuming a fit without chisq_lines.
+
+        Resuming a photometry-only ``.h5`` posterior with
+        ``load_line_fluxes`` and ``full_catalogue=True`` raises
+        ``ValueError`` advising ``overwrite=True``.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        from bagpipes_extended.sed import _SFH_DERIVED_VARS
+
+        filt_list = TestAtlasFitterEdgeCases._write_tophat_filters(tmp_path)
+        fi = {
+            "redshift": 0.5,
+            "exponential": {
+                "age": (0.2, 2.0),
+                "tau": 0.5,
+                "metallicity": 0.5,
+                "massformed": 9.5,
+            },
+            "nebular": {"logU": -2.5},
+            "dust": {"type": "Calzetti", "Av": 0.2},
+        }
+        phot_atlas = np.array([[1e-18, 2e-18], [2e-18, 1e-18]], dtype=np.float64)
+        line_atlas = np.array([[1e-16, 2e-16], [5e-16, 0.5e-16]], dtype=np.float64)
+        line_list = [self._HA, self._OIII]
+        params = {"exponential:age": np.array([0.5, 1.5], dtype=np.float64)}
+        derived = {
+            var: np.array([9.0, 9.2], dtype=np.float64) for var in _SFH_DERIVED_VARS
+        }
+
+        atlas_path = tmp_path / "atlas_resume_check.h5"
+        out_path = tmp_path / "out_resume_check"
+        self._write_line_atlas(
+            atlas_path,
+            fi,
+            filt_list,
+            phot_atlas,
+            line_atlas,
+            line_list,
+            params,
+            derived,
+        )
+        obs_phot = np.array([[1e-18, 1e-19], [2e-18, 1e-19]], dtype=np.float64)
+
+        # Create a photometry-only posterior without chisq_lines
+        with AtlasFitter(fi, atlas_path, out_path, seed=3, overwrite=True) as fitter:
+            fitter.fit_catalogue(
+                IDs=["g1"],
+                load_data=lambda _: obs_phot,
+                cat_filt_list=filt_list,
+                run="phot_only",
+                n_posterior=10,
+                full_catalogue=True,
+                phot_units="ergscma",
+            )
+
+        with AtlasFitter(fi, atlas_path, out_path, seed=3, overwrite=False) as fitter2:
+            with pytest.raises(ValueError, match="overwrite=True"):
+                fitter2.fit_catalogue(
+                    IDs=["g1"],
+                    load_data=lambda _: obs_phot,
+                    cat_filt_list=filt_list,
+                    run="phot_only",
+                    n_posterior=10,
+                    full_catalogue=True,
+                    load_line_fluxes=lambda _: (
+                        line_list,
+                        np.array([[1e-16, 1e-17], [2e-16, 1e-17]], dtype=np.float64),
+                    ),
+                    phot_units="ergscma",
+                )

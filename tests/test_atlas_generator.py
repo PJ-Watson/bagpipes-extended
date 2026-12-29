@@ -69,6 +69,7 @@ def _make_mock_spec_gen(
         return_sfh_unphysical: bool = True,
         fast_spec_only: bool = True,
         out: np.ndarray | None = None,
+        compute_lines: bool = False,
     ) -> np.ndarray:
         vec = np.array(param_vector, dtype=float, copy=True)
         spec_gen.recorded_params.append(vec)
@@ -1056,5 +1057,209 @@ class TestWorkerHelpers:
                 np.testing.assert_allclose(parent_params[:, 1], [1.5, 0.7])
                 assert np.all(np.isfinite(parent_model))
                 assert np.all(np.isfinite(parent_derived))
+            finally:
+                _close_worker_handles()
+
+
+class TestLineAtlasGeneration:
+    """
+    Tests for ``line_list`` and ``line_atlas`` generation in `AtlasGenerator`.
+
+    Covers validation errors, single-process and worker-process line-flux
+    storage, unphysical-row filtering, HDF5 schema, and ``float32`` dtype
+    casting.
+    """
+
+    @staticmethod
+    def _nebular_fit_instructions() -> dict[str, Any]:
+        """
+        Return minimal fit instructions containing a ``nebular`` component.
+
+        Returns
+        -------
+        dict
+            Fit instructions dictionary with free ``exponential:age`` and
+            fixed ``nebular:logU``.
+        """
+        return {
+            "redshift": 1.0,
+            "exponential": {
+                "age": (0.1, 2.0),
+                "tau": 0.5,
+                "metallicity": 0.5,
+                "massformed": 9.5,
+            },
+            "nebular": {"logU": -2.5},
+        }
+
+    def test_line_list_validation(self) -> None:
+        """
+        Verify ``AtlasGenerator`` rejects invalid ``line_list`` arguments.
+        """
+        ha = "H  1  6562.80A"
+        oiii = "O  3  5006.84A"
+        fi_neb = self._nebular_fit_instructions()
+        fi_no_neb = {
+            "redshift": 1.0,
+            "exponential": {"age": (0.1, 2.0), "massformed": 9.5},
+        }
+
+        with pytest.raises(ValueError, match="must be a sequence"):
+            AtlasGenerator(fi_neb, filt_list=["f1"], line_list=ha)
+        with pytest.raises(ValueError, match="must not be empty"):
+            AtlasGenerator(fi_neb, filt_list=["f1"], line_list=[])
+        with pytest.raises(ValueError, match="nebular"):
+            AtlasGenerator(fi_no_neb, filt_list=["f1"], line_list=[ha])
+        with pytest.raises(ValueError, match="Unknown emission line"):
+            AtlasGenerator(fi_neb, filt_list=["f1"], line_list=["NO_SUCH_LINE"])
+        with pytest.raises(ValueError, match="duplicate"):
+            AtlasGenerator(fi_neb, filt_list=["f1"], line_list=[ha, ha])
+
+        with AtlasGenerator(fi_neb, filt_list=["f1"], line_list=[ha, oiii]) as gen:
+            assert gen.line_list == (ha, oiii)
+            assert "line_list" not in gen._model_kwargs
+
+    def test_single_process_line_atlas_and_write_samples(self, tmp_path: Path) -> None:
+        """
+        Verify single-process ``line_atlas`` capture, filtering, and casting.
+
+        Parameters
+        ----------
+        tmp_path : pathlib.Path
+            The built-in pytest temporary directory fixture path.
+        """
+        from bagpipes import config
+
+        ha = "H  1  6562.80A"
+        oiii = "O  3  5006.84A"
+        ha_idx = list(config.line_names).index(ha)
+        oiii_idx = list(config.line_names).index(oiii)
+        n_all = len(config.line_names)
+
+        fi = self._nebular_fit_instructions()
+        fake_lines = [
+            np.arange(n_all, dtype=np.float64) * 1e-19 + 1e-17,
+            np.arange(n_all, dtype=np.float64) * 1e-19 + 2e-17,
+            np.arange(n_all, dtype=np.float64) * 1e-19 + 3e-17,
+        ]
+        call_state = {"i": 0}
+
+        with (
+            patch(
+                "bagpipes_extended.sed.atlas_generator.BagpipesSpecGenerator"
+            ) as mock_sg_cls,
+            AtlasGenerator(fi, filt_list=["f1", "f2"], line_list=[ha, oiii]) as gen,
+        ):
+            mock_sg = mock_sg_cls.return_value
+
+            def _fake_sample_phot(vec: np.ndarray, **kwargs: Any) -> np.ndarray:
+                assert kwargs.get("compute_lines") is True
+                i = call_state["i"]
+                call_state["i"] += 1
+                mock_sg.model_gal = SimpleNamespace(
+                    sfh=SimpleNamespace(unphysical=(i == 1)),
+                    _em_lines=fake_lines[i],
+                )
+                return np.array([1e-18, 2e-18, float(i == 1)], dtype=np.float64)
+
+            mock_sg.sample_phot.side_effect = _fake_sample_phot
+            gen.gen_samples(n_samples=3, seed=5, parallel=0, store_derived=False)
+
+            assert gen.line_atlas is not None
+            assert gen.line_atlas.shape == (3, 2)
+            assert np.all(np.isnan(gen.line_atlas[1]))
+
+            out_path = tmp_path / "line_atlas_f32.h5"
+            gen.write_samples(out_path, atlas_dtype=np.float32)
+
+        with h5py.File(out_path, "r") as h5f:
+            assert h5f.attrs["line_list"] == str([ha, oiii])
+            assert "line_atlas" in h5f
+            ds = h5f["line_atlas"][:]
+            assert ds.dtype == np.float32
+            assert ds.shape == (2, 2)
+            expected = np.array(
+                [
+                    [fake_lines[0][ha_idx], fake_lines[0][oiii_idx]],
+                    [fake_lines[2][ha_idx], fake_lines[2][oiii_idx]],
+                ],
+                dtype=np.float32,
+            )
+            np.testing.assert_allclose(ds, expected)
+
+    def test_worker_process_batch_populates_line_atlas(self) -> None:
+        """
+        Verify ``init_worker`` and ``worker_process_batch`` fill ``line_atlas``.
+        """
+        from bagpipes import config
+
+        ha = "H  1  6562.80A"
+        oiii = "O  3  5006.84A"
+        ha_idx = list(config.line_names).index(ha)
+        oiii_idx = list(config.line_names).index(oiii)
+        n_all = len(config.line_names)
+        fake_em = np.full(n_all, 5.0e-18, dtype=np.float64)
+        fake_em[ha_idx] = 1.2e-16
+        fake_em[oiii_idx] = 2.4e-16
+
+        fi = self._nebular_fit_instructions()
+        n_samples = 2
+        n_sampled = 1
+        n_output = 3
+        n_lines = 2
+        itemsize = np.dtype(float).itemsize
+
+        with (
+            SharedMemoryManager(ctx=_get_smm_context()) as smm,
+            patch(
+                "bagpipes_extended.sed.atlas_generator.BagpipesSpecGenerator"
+            ) as mock_sg_cls,
+        ):
+            mock_sg = mock_sg_cls.return_value
+            mock_sg.model_gal = SimpleNamespace(
+                sfh=SimpleNamespace(unphysical=False),
+                _em_lines=fake_em,
+            )
+
+            def _fake_sample_phot(
+                vec: np.ndarray, out: np.ndarray, compute_lines: bool = False
+            ) -> np.ndarray:
+                assert compute_lines is True
+                out[:] = [1e-18, 2e-18, 0.0]
+                return out
+
+            mock_sg.sample_phot.side_effect = _fake_sample_phot
+
+            shm_params = smm.SharedMemory(size=n_samples * n_sampled * itemsize)
+            shm_model = smm.SharedMemory(size=n_samples * n_output * itemsize)
+            shm_lines = smm.SharedMemory(size=n_samples * n_lines * itemsize)
+            parent_params = np.ndarray(
+                (n_samples, n_sampled), dtype=float, buffer=shm_params.buf
+            )
+            parent_params[:] = [[0.25], [0.75]]
+            parent_lines = np.ndarray(
+                (n_samples, n_lines), dtype=float, buffer=shm_lines.buf
+            )
+            try:
+                init_worker(
+                    shared_init_params_name=shm_params.name,
+                    shared_init_params_shape=(n_samples, n_sampled),
+                    shared_model_atlas_name=shm_model.name,
+                    shared_model_atlas_shape=(n_samples, n_output),
+                    fit_instructions=fi,
+                    model_kwargs={"filt_list": ["f1", "f2"], "phot_units": "ergscma"},
+                    prior_args=([(0.1, 2.0)], ["uniform"], [{}]),
+                    full_ndim=2,
+                    factored_mass_idx=1,
+                    factored_mass_ref=9.5,
+                    shared_line_atlas_name=shm_lines.name,
+                    shared_line_atlas_shape=(n_samples, n_lines),
+                    line_indices=np.array([ha_idx, oiii_idx], dtype=np.intp),
+                )
+                assert worker_process_batch((0, 2)) == 2
+                np.testing.assert_allclose(
+                    parent_lines,
+                    np.array([[1.2e-16, 2.4e-16], [1.2e-16, 2.4e-16]]),
+                )
             finally:
                 _close_worker_handles()
