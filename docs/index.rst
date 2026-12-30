@@ -15,5 +15,6 @@ documentation for details.
    :maxdepth: 2
    :caption: Contents:
 
-   sed/index
+   atlas/index
+   reference/index
    c_utils/index
