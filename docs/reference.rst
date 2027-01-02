@@ -130,3 +130,45 @@ below:
    - ``bagpipes_extended.extensions``: ``mod_get_basic_quantities``,
      ``mod_get_advanced_quantities``, ``mod_lnlike_line_fluxes``
    - ``bagpipes_extended.plotting``: ``modLogFormatter``, ``mscatter``
+
+Model Atlas
+-----------
+
+.. automodapi:: bagpipes_extended.atlas
+   :headings: ^~
+
+Spectrum Synthesis
+------------------
+
+.. automodapi:: bagpipes_extended.specgen
+   :headings: ^~
+
+SFH, Extensions & Catalogue Fitting
+-----------------------------------
+
+.. automodapi:: bagpipes_extended.sfh
+   :headings: ^~
+
+.. automodapi:: bagpipes_extended.extensions
+   :headings: ^~
+
+.. automodapi:: bagpipes_extended.catalogue
+   :headings: ^~
+
+I/O, Presets & Plotting
+-----------------------
+
+.. automodapi:: bagpipes_extended.io
+   :headings: ^~
+
+.. automodapi:: bagpipes_extended.presets
+   :headings: ^~
+
+.. automodapi:: bagpipes_extended.plotting
+   :headings: ^~
+
+Cython Kernels
+--------------
+
+.. automodapi:: bagpipes_extended.c_utils
+   :headings: ^~
