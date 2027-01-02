@@ -67,7 +67,7 @@ photometry, and ``extra_derived=True`` to pre-compute ``sfr10``, ``sfr100``,
 .. tip:: Always use a context manager (``with ...:``) or call ``.close()``
     explicitly so worker pools and shared-memory blocks are released cleanly.
 
-1. Inspect an Existing Atlas
+2. Inspect an Existing Atlas
 ----------------------------
 
 Use ``inspect_atlas`` to check an atlas's metadata, redshift coverage, schema,
@@ -149,7 +149,7 @@ Additional keyword arguments on ``fit_catalogue`` include
 ``analysis_function`` for custom per-object post-processing. These have the
 same arguments as their standard ``bagpipes`` equivalents.
 
-1. Synthesise Spectra and Emission Lines
+4. Synthesise Spectra and Emission Lines
 ----------------------------------------
 
 Use ``BagpipesSpecGenerator`` for fast repeated spectrum evaluation from a

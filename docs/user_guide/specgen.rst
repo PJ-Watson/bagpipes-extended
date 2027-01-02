@@ -28,8 +28,8 @@ Three classes cooperate to provide fast model evaluation:
   (default ``True``), and ``compute_lines`` (default ``False``).
 - ``BagpipesSpecGenerator`` --- high-level wrapper accepting
   ``fit_instructions``, optional scalar ``veldisp``, optional ``spec_wavs``
-  (observed-frame vacuum wavelengths in :math:`\mathrm{\AA}`), and additional
-  ``**model_kwargs`` forwarded to ``ExtendedModelGalaxy`` (such as
+  (observed-frame vacuum wavelengths in :math:`\mathring{\mathrm{A}}`), and
+  additional ``**model_kwargs`` forwarded to ``ExtendedModelGalaxy`` (such as
   ``filt_list``, ``spec_units``, ``phot_units``, ``index_list``, and
   ``exact_line_phot``). It parses free parameters into ``spec_gen.params``
   (sorted alphabetically, handling mirrored and Dirichlet parameters), lazily
@@ -59,8 +59,8 @@ parameter vector ordered according to ``spec_gen.params``:
   :math:`\mathrm{erg\,s^{-1}\,cm^{-2}}`.
 - Output flux-density units are controlled by ``spec_units`` in
   ``**model_kwargs``: ``"ergscma"`` (default,
-  :math:`\mathrm{erg\,s^{-1}\,cm^{-2}\,\AA^{-1}}`) or ``"mujy"``
-  (:math:`\mu\mathrm{Jy}`).
+  :math:`\mathrm{erg\,s^{-1}\,cm^{-2}}\,\mathring{\mathrm{A}}^{-1}`) or
+  ``"mujy"`` (:math:`\mu\mathrm{Jy}`).
 
 Controlling Nebular Emission and Photometry
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -242,18 +242,18 @@ before final resampling onto ``spec_wavs``, ensuring consistent alignment with
 space-based vacuum wavelength grids (such as JWST and HST grism spectra).
 
 ``air_to_vac(wavelength)`` implements equation 65 of Greisen et al. (2006)
-strictly above :math:`2000\,\mathrm{\AA}` (leaving wavelengths
-:math:`\le 2000\,\mathrm{\AA}` unchanged):
+strictly above :math:`2000\,\mathring{\mathrm{A}}` (leaving wavelengths
+:math:`\le 2000\,\mathring{\mathrm{A}}` unchanged):
 
 .. math::
 
    \lambda_{\mathrm{vac}} = \lambda_{\mathrm{air}}
    \left[1 + 10^{-6}\left(287.6155 + 1.62887\,\sigma^2 + 0.01360\,\sigma^4
    \right)\right],
-   \qquad \sigma = \frac{10^4\,\mathrm{\AA}}{\lambda_{\mathrm{air}}}.
+   \qquad \sigma = \frac{10^4\,\mathring{\mathrm{A}}}{\lambda_{\mathrm{air}}}.
 
-It returns a new array copy in :math:`\mathrm{\AA}` without modifying the input
-array:
+It returns a new array copy in :math:`\mathring{\mathrm{A}}` without modifying
+the input array:
 
 .. code-block:: python
 

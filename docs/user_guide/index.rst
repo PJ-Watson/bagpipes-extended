@@ -3,7 +3,7 @@ User Guide
 
 This guide provides detailed explanations of the methodology, configuration
 options, and caveats behind ``bagpipes-extended``. For a short example of an
-end-to-end workflow, I would recommended starting with the
+end-to-end workflow, I would recommend starting with the
 :doc:`../quickstart`. For a complete description of all class and function
 signatures, consult the :doc:`../reference`.
 

@@ -208,9 +208,9 @@ Photometric Units and Filter-List Handling
 ------------------------------------------
 
 Two photometric flux-density units are supported: ``"ergscma"``
-(:math:`\mathrm{erg\,s^{-1}\,cm^{-2}\,\AA^{-1}}`) and ``"mujy"``
-(:math:`\mu\mathrm{Jy}`). To match upstream ``bagpipes`` conventions, the
-defaults intentionally differ:
+(:math:`\mathrm{erg\,s^{-1}\,cm^{-2}}\,\mathring{\mathrm{A}}^{-1}`) and
+``"mujy"`` (:math:`\mu\mathrm{Jy}`). To match upstream ``bagpipes``
+conventions, the defaults intentionally differ:
 
 - ``AtlasGenerator`` defaults to ``phot_units="ergscma"`` (matching
   ``bagpipes.model_galaxy``).
@@ -219,9 +219,9 @@ defaults intentionally differ:
 
 ``AtlasFitter`` reads ``atlas_phot_units`` directly from the atlas metadata and
 converts observed photometry from the caller's ``phot_units`` into the atlas
-units automatically using :math:`F_\lambda = F_\nu \cdot (10^{-29} \times \
+units automatically using :math:`F_\lambda = F_\nu \cdot (10^{-29} \times
 2.9979 \times 10^{18}) / \lambda_{\mathrm{eff}}^2`
-(with :math:`\lambda_{\mathrm{eff}}` in :math:`\mathrm{\AA}`).
+(with :math:`\lambda_{\mathrm{eff}}` in :math:`\mathring{\mathrm{A}}`).
 
 Filter lists passed via ``cat_filt_list`` are normalised (resolved to absolute
 paths when the files exist on disk) and strictly validated against the atlas's
