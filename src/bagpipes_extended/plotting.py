@@ -20,7 +20,6 @@ __all__ = [
     "modLogFormatter",
     "mscatter",
     "mujy_summary_plot",
-    "_hist1d",
 ]
 
 
