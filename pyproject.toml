@@ -97,8 +97,8 @@ dev = [
 ]
 docs = [
     "sphinx-copybutton>=0.5",
-    "sphinx<9.0",
+    "sphinx>=8.0",
     "numpydoc>=1.10",
     "sphinx-astropy>=1.10",
-    "pydata-sphinx-theme>=0.16.1",
+    "pydata-sphinx-theme>=0.18",
 ]
